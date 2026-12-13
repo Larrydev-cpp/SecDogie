@@ -16,6 +16,8 @@ out, by running the rules.
 """
 from __future__ import annotations
 
+import hashlib
+import struct
 import time
 from dataclasses import dataclass, field
 
@@ -703,6 +705,95 @@ class ShadowRollout:
         return round((self.candidate_utility - self.baseline_utility) + (self.baseline_risk - self.candidate_risk), 6)
 
 
+COUNTERFACTUAL_NODE_SIZE = 84
+# Layout (84 B exact): parent_id(i32) + node_id(u32) + rvq_indices(16 x u16 = 32B)
+# + action_hash(16B) + utility(f64) + risk(f64) + gain(f64) + taint_mask(u8) + verified(u8) + depth(u16) = 84 B
+_COUNTERFACTUAL_NODE_STRUCT = struct.Struct("<iI16H16sdddBBH")
+assert _COUNTERFACTUAL_NODE_STRUCT.size == COUNTERFACTUAL_NODE_SIZE
+
+
+@dataclass(frozen=True)
+class CounterfactualNode:
+    """Fixed 84-byte counterfactual search node stored in ``ShadowRolloutBuffer``."""
+
+    node_id: int
+    parent_id: int = -1
+    rvq_indices: tuple[int, ...] = (0,) * 16
+    action_hash: bytes = b"\x00" * 16
+    utility: float = 0.0
+    risk: float = 0.0
+    gain: float = 0.0
+    taint_mask: int = 0x04  # TAINT_SHADOW_ROLLOUT by default
+    verified: bool = False
+    depth: int = 0
+
+    def __post_init__(self) -> None:
+        if len(self.rvq_indices) != 16:
+            raise ValueError(f"rvq_indices must contain 16 uint16 entries, got {len(self.rvq_indices)}")
+        if len(self.action_hash) != 16:
+            raise ValueError(f"action_hash must be 16 bytes, got {len(self.action_hash)}")
+
+    def pack(self) -> bytes:
+        return _COUNTERFACTUAL_NODE_STRUCT.pack(
+            int(self.parent_id),
+            int(self.node_id) & 0xFFFFFFFF,
+            *(int(x) & 0xFFFF for x in self.rvq_indices),
+            bytes(self.action_hash),
+            float(self.utility),
+            float(self.risk),
+            float(self.gain),
+            int(self.taint_mask) & 0xFF,
+            1 if self.verified else 0,
+            int(self.depth) & 0xFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, raw: bytes | memoryview) -> CounterfactualNode:
+        buf = bytes(raw)
+        if len(buf) != COUNTERFACTUAL_NODE_SIZE:
+            raise ValueError(f"CounterfactualNode must be {COUNTERFACTUAL_NODE_SIZE} bytes, got {len(buf)}")
+        unpacked = _COUNTERFACTUAL_NODE_STRUCT.unpack(buf)
+        return cls(
+            parent_id=int(unpacked[0]),
+            node_id=int(unpacked[1]),
+            rvq_indices=tuple(int(x) for x in unpacked[2:18]),
+            action_hash=bytes(unpacked[18]),
+            utility=float(unpacked[19]),
+            risk=float(unpacked[20]),
+            gain=float(unpacked[21]),
+            taint_mask=int(unpacked[22]),
+            verified=bool(unpacked[23]),
+            depth=int(unpacked[24]),
+        )
+
+    @classmethod
+    def from_shadow_rollout(
+        cls,
+        rollout: ShadowRollout,
+        *,
+        node_id: int = 0,
+        parent_id: int = -1,
+        rvq_indices: tuple[int, ...] | None = None,
+        depth: int = 1,
+    ) -> CounterfactualNode:
+        a_hash = hashlib.blake2b(
+            f"{rollout.rollout_id}|{rollout.task_id}|{rollout.candidate_action}".encode(),
+            digest_size=16,
+        ).digest()
+        return cls(
+            node_id=node_id,
+            parent_id=parent_id,
+            rvq_indices=rvq_indices if rvq_indices is not None else (0,) * 16,
+            action_hash=a_hash,
+            utility=float(rollout.candidate_utility),
+            risk=float(rollout.candidate_risk),
+            gain=float(rollout.counterfactual_gain),
+            taint_mask=int(rollout.taint_flags),
+            verified=bool(rollout.verified),
+            depth=int(depth),
+        )
+
+
 class ShadowRolloutBuffer:
     """Ephemeral scratchpad for DMN counterfactual rollouts, strictly purged during synthetic sleep."""
 
@@ -838,8 +929,10 @@ __all__ = [
     "ACTS",
     "Act",
     "COSTS",
+    "COUNTERFACTUAL_NODE_SIZE",
     "CausalTransition",
     "CausalWorldGraph",
+    "CounterfactualNode",
     "FACTS",
     "Fact",
     "Goal",

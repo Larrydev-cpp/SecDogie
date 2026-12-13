@@ -158,6 +158,119 @@ class VerificationResult:
         }
 
 
+def prior_score_to_confidence(
+    prior_score: float,
+    *,
+    scale: float = 0.5,
+    bias: float = -1.5,
+) -> float:
+    """Map an unbounded hypothesis ``prior_score`` into a calibrated ``(0, 1)`` probability via logistic sigmoid."""
+    z = float(scale) * float(prior_score) + float(bias)
+    z = max(-30.0, min(30.0, z))
+    p = 1.0 / (1.0 + math.exp(-z))
+    return max(1e-6, min(1.0 - 1e-6, p))
+
+
+class OnlineConfidenceCalibrator:
+    """Standalone Platt/temperature-scaling calibrator matching ``MetacognitiveCalibrator`` API."""
+
+    def __init__(self, *, num_bins: int = 10, temperature: float = 1.0) -> None:
+        self.num_bins = max(2, int(num_bins))
+        self.temperature = max(0.1, float(temperature))
+        self._records: list[tuple[float, int]] = []
+
+    def record(self, confidence: float, correct: bool) -> None:
+        p = max(1e-6, min(1.0 - 1e-6, float(confidence)))
+        self._records.append((p, 1 if correct else 0))
+
+    @staticmethod
+    def _apply_temp(p: float, temp: float) -> float:
+        clipped = max(1e-6, min(1.0 - 1e-6, float(p)))
+        logit = math.log(clipped / (1.0 - clipped))
+        scaled = max(-30.0, min(30.0, logit / max(0.05, float(temp))))
+        return 1.0 / (1.0 + math.exp(-scaled))
+
+    def calibrate_confidence(self, raw_confidence: float) -> float:
+        return self._apply_temp(raw_confidence, self.temperature)
+
+    def fit_temperature(self, *, candidates: Sequence[float] | None = None) -> float:
+        if not self._records:
+            return self.temperature
+        grid = (
+            list(candidates)
+            if candidates is not None
+            else [round(0.25 + 0.1 * i, 2) for i in range(48)]
+        )
+        best_t = self.temperature
+        best_loss = float("inf")
+        for t in grid:
+            nll = 0.0
+            for p, y in self._records:
+                q = max(1e-6, min(1.0 - 1e-6, self._apply_temp(p, t)))
+                nll += -(y * math.log(q) + (1 - y) * math.log(1.0 - q))
+            nll /= float(len(self._records))
+            if nll < best_loss:
+                best_loss = nll
+                best_t = float(t)
+        self.temperature = best_t
+        return self.temperature
+
+    def report(self, *, calibrated: bool = True) -> dict[str, Any]:
+        n = len(self._records)
+        if n == 0:
+            return {
+                "count": 0,
+                "ece": 0.0,
+                "brier_score": 0.0,
+                "mean_confidence": 0.0,
+                "empirical_accuracy": 0.0,
+                "temperature": round(self.temperature, 4),
+                "bins": (),
+            }
+        temp = self.temperature if calibrated else 1.0
+        probs = [self._apply_temp(p, temp) for p, _ in self._records]
+        labels = [y for _, y in self._records]
+        brier = sum((q - y) ** 2 for q, y in zip(probs, labels, strict=True)) / float(n)
+        buckets: list[list[tuple[float, int]]] = [[] for _ in range(self.num_bins)]
+        for q, y in zip(probs, labels, strict=True):
+            buckets[min(self.num_bins - 1, int(q * self.num_bins))].append((q, y))
+        ece = 0.0
+        bin_rows: list[dict[str, float | int]] = []
+        for idx, bucket in enumerate(buckets):
+            if not bucket:
+                continue
+            avg_conf = sum(q for q, _ in bucket) / float(len(bucket))
+            avg_acc = sum(y for _, y in bucket) / float(len(bucket))
+            ece += (len(bucket) / float(n)) * abs(avg_acc - avg_conf)
+            bin_rows.append(
+                {
+                    "bin": idx,
+                    "count": len(bucket),
+                    "avg_confidence": round(avg_conf, 5),
+                    "avg_accuracy": round(avg_acc, 5),
+                    "gap": round(abs(avg_acc - avg_conf), 5),
+                }
+            )
+        return {
+            "count": n,
+            "ece": round(ece, 6),
+            "brier_score": round(brier, 6),
+            "mean_confidence": round(sum(probs) / float(n), 6),
+            "empirical_accuracy": round(sum(labels) / float(n), 6),
+            "temperature": round(temp, 4),
+            "bins": tuple(bin_rows),
+        }
+
+
+def _default_calibrator() -> Any:
+    try:
+        from secdogie_life.pulse import MetacognitiveCalibrator
+
+        return MetacognitiveCalibrator()
+    except ImportError:
+        return OnlineConfidenceCalibrator()
+
+
 @dataclass(frozen=True)
 class CandidateHypothesis:
     """One structured symbolic, DSL, formal, or code-patch candidate to verify."""
@@ -171,6 +284,11 @@ class CandidateHypothesis:
     params: dict[str, Any] = field(default_factory=dict)
     prior_score: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def predicted_confidence(self) -> float:
+        """Logistic mapping of unbounded ``prior_score`` into ``(0, 1)`` confidence."""
+        return prior_score_to_confidence(self.prior_score)
 
 
 @dataclass(frozen=True)
@@ -2292,11 +2410,46 @@ class GridConstraintProfile:
 class SymbolicVerifierLoop:
     """Stateful residual-guided verifier loop supporting single- and multi-node mesh search."""
 
-    def __init__(self, *, limits: SandboxLimits | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        limits: SandboxLimits | None = None,
+        calibrator: Any = None,
+    ) -> None:
         self.limits = limits or SandboxLimits()
         self._lock = threading.Lock()
         self.witness_cases: list[dict[str, Any]] = []
         self._witness_seen: set[str] = set()
+        self.calibrator: Any = calibrator if calibrator is not None else _default_calibrator()
+
+    def _record_calibration(
+        self,
+        *,
+        prior_score: float | None = None,
+        confidence: float | None = None,
+        passed: bool,
+    ) -> float | None:
+        if self.calibrator is None:
+            return None
+        if confidence is not None:
+            raw_conf = max(1e-6, min(1.0 - 1e-6, float(confidence)))
+        elif prior_score is not None:
+            raw_conf = prior_score_to_confidence(prior_score)
+        else:
+            return None
+        with self._lock:
+            self.calibrator.record(raw_conf, bool(passed))
+            return float(self.calibrator.calibrate_confidence(raw_conf))
+
+    def calibration_report(self, *, calibrated: bool = True) -> Any:
+        """Return live system-level ECE/Brier calibration metrics from recorded verifier outcomes."""
+        with self._lock:
+            return self.calibrator.report(calibrated=calibrated)
+
+    def fit_calibration(self) -> float:
+        """Fit scalar Platt temperature on accumulated verification outcomes."""
+        with self._lock:
+            return float(self.calibrator.fit_temperature())
 
     def reset_witnesses(self) -> None:
         with self._lock:
@@ -2328,19 +2481,37 @@ class SymbolicVerifierLoop:
         examples: Sequence[tuple[Sequence[Sequence[int]], Sequence[Sequence[int]]]],
         *,
         library: Any = None,
+        prior_score: float | None = None,
+        confidence: float | None = None,
     ) -> VerificationResult:
-        return verify_grid_hypothesis(ops, examples, library=library, limits=self.limits)
+        res = verify_grid_hypothesis(ops, examples, library=library, limits=self.limits)
+        self._record_calibration(prior_score=prior_score, confidence=confidence, passed=res.passed)
+        return res
 
-    def verify_python(self, code: str, assertions: Sequence[str]) -> VerificationResult:
-        return run_sandboxed_python_assertions(code, assertions, limits=self.limits)
+    def verify_python(
+        self,
+        code: str,
+        assertions: Sequence[str],
+        *,
+        prior_score: float | None = None,
+        confidence: float | None = None,
+    ) -> VerificationResult:
+        res = run_sandboxed_python_assertions(code, assertions, limits=self.limits)
+        self._record_calibration(prior_score=prior_score, confidence=confidence, passed=res.passed)
+        return res
 
     def verify_pytest(
         self,
         repo_dir: str | Path,
         patch_map: Mapping[str, str],
         test_paths: Sequence[str] = (),
+        *,
+        prior_score: float | None = None,
+        confidence: float | None = None,
     ) -> VerificationResult:
-        return run_sandboxed_pytest(repo_dir, patch_map, test_paths, limits=self.limits)
+        res = run_sandboxed_pytest(repo_dir, patch_map, test_paths, limits=self.limits)
+        self._record_calibration(prior_score=prior_score, confidence=confidence, passed=res.passed)
+        return res
 
     def verify_formal(
         self,
@@ -2349,6 +2520,8 @@ class SymbolicVerifierLoop:
         domain_cases: Sequence[Mapping[str, Any]] = (),
         *,
         stop_on_first: bool = True,
+        prior_score: float | None = None,
+        confidence: float | None = None,
     ) -> VerificationResult:
         ordered = self.prioritized_cases(domain_cases)
         res = verify_formal_invariant(
@@ -2358,6 +2531,7 @@ class SymbolicVerifierLoop:
             limits=self.limits,
             stop_on_first=stop_on_first,
         )
+        self._record_calibration(prior_score=prior_score, confidence=confidence, passed=res.passed)
         if not res.passed and res.counterexamples:
             c = res.counterexamples[0].get("case")
             if isinstance(c, Mapping) and c:
@@ -2456,6 +2630,7 @@ class SymbolicVerifierLoop:
                     break
                 tried += 1
                 res = fn(cand)
+                self._record_calibration(prior_score=cand.prior_score, passed=res.passed)
                 if best_r is None or res.score > best_r.score:
                     best_c = cand
                     best_r = res
@@ -2721,6 +2896,7 @@ __all__ = [
     "CandidateHypothesis",
     "Grid",
     "GridConstraintProfile",
+    "OnlineConfidenceCalibrator",
     "SandboxLimits",
     "SignedBranchVerdict",
     "SymbolicVerifierLoop",
@@ -2732,6 +2908,7 @@ __all__ = [
     "expand_grid_ops",
     "grid_shape",
     "normalize_grid",
+    "prior_score_to_confidence",
     "run_sandboxed_pytest",
     "run_sandboxed_python_assertions",
     "verify_ast_hard",

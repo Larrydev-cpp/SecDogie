@@ -800,6 +800,7 @@ class UnifiedFrontierReasoner:
         self_model: Any = None,
         socratic_gate: Any = None,
         fork_manager: Any = None,
+        calibrator: Any = None,
     ) -> None:
         self.node_id = str(node_id)
         self.dim = int(dim)
@@ -824,7 +825,13 @@ class UnifiedFrontierReasoner:
             ),
         )
         self.codebook = codebook if codebook is not None else CleanupCodebook()
-        self.verifier = verifier_loop if verifier_loop is not None else SymbolicVerifierLoop(limits=self.limits)
+        if verifier_loop is not None:
+            self.verifier = verifier_loop
+            if calibrator is not None:
+                self.verifier.calibrator = calibrator
+        else:
+            self.verifier = SymbolicVerifierLoop(limits=self.limits, calibrator=calibrator)
+        self.calibrator = self.verifier.calibrator
         self.on_knowledge_gap = on_knowledge_gap
         self.self_model = self_model
         from .socratic_arc import DynamicSocraticArcGate
@@ -837,6 +844,14 @@ class UnifiedFrontierReasoner:
         # Verified Episode-VSA structural signature -> operator-sequence priors (for pass@1 transfer)
         self._episodic_priors: dict[tuple[str, str], list[tuple[str, ...]]] = {}
         self._episodic_vsa_coords: list[tuple[str, bytes, tuple[str, ...]]] = []
+
+    def calibration_report(self, *, calibrated: bool = True) -> Any:
+        """Return live system-level ECE/Brier calibration report from the verifier loop."""
+        return self.verifier.calibration_report(calibrated=calibrated)
+
+    def fit_calibration(self) -> float:
+        """Fit Platt scaling temperature on recorded verifier outcomes."""
+        return self.verifier.fit_calibration()
 
     def _mounted_shard_count(self) -> int:
         pool = self.memory_pool

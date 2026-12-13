@@ -244,24 +244,21 @@ class ProductKeyMemoryLayer:
         return _hash_vec(text, self.value_dim, salt=b"sd-pkval")
 
     def _candidate_slot_ids(self, key_vec: np.ndarray, *, probe_k: int | None = None) -> list[int]:
-        """O(sqrt(N)) Cartesian Product-Key routing: top-k left x top-k right subkeys."""
+        """O(sqrt(N)) Cartesian Product-Key routing: full top-k left x top-k right subkeys."""
         k_vec = np.asarray(key_vec, dtype=np.float32).ravel()
         if k_vec.size != self.key_dim:
             raise ValueError(f"Expected key_vec dim {self.key_dim}, got {k_vec.size}")
-        pk = min(self.num_subkeys, probe_k if probe_k is not None else self.bucket_probe_k)
+        pk = min(self.num_subkeys, max(2, int(probe_k if probe_k is not None else self.bucket_probe_k)))
         s_left = self._c1 @ k_vec[: self.half_dim]
         s_right = self._c2 @ k_vec[self.half_dim :]
 
-        top_l = np.argpartition(s_left, -pk)[-pk:]
-        top_r = np.argpartition(s_right, -pk)[-pk:]
-        pairs: list[tuple[float, int]] = []
-        for i in top_l:
-            si = float(s_left[i])
-            base = int(i) * self.num_subkeys
-            for j in top_r:
-                pairs.append((si + float(s_right[j]), base + int(j)))
-        pairs.sort(key=lambda item: item[0], reverse=True)
-        return [slot_id for _score, slot_id in pairs[: pk * 2]]
+        top_l = np.argpartition(s_left, -pk)[-pk:] if pk < self.num_subkeys else np.arange(self.num_subkeys)
+        top_r = np.argpartition(s_right, -pk)[-pk:] if pk < self.num_subkeys else np.arange(self.num_subkeys)
+        grid = s_left[top_l][:, None] + s_right[top_r][None, :]
+        flat_scores = grid.ravel()
+        order = np.argsort(flat_scores)[::-1]
+        slots_grid = (top_l.astype(np.int64)[:, None] * self.num_subkeys + top_r.astype(np.int64)[None, :]).ravel()
+        return [int(slots_grid[idx]) for idx in order]
 
     def write_once(
         self,
@@ -335,42 +332,74 @@ class ProductKeyMemoryLayer:
         top_k: int = 5,
         probe_k: int | None = None,
     ) -> MemoryQueryResult:
-        """Query sparse Product-Key buckets (unpacks ONLY probed 5-in-1 candidate slots)."""
+        """Query sparse Product-Key buckets with bounded adaptive widening for associative top-k recall."""
         q = np.asarray(key_vec, dtype=np.float32).ravel()
         qn = float(np.linalg.norm(q))
         if qn < 1e-8 or not self._by_concept:
             return MemoryQueryResult((), 0, self.virtual_slots, 0.0)
         q_u = q / qn
 
-        cand_slots = self._candidate_slot_ids(q_u, probe_k=probe_k)
+        k_lim = max(1, int(top_k))
+        occupied_total = len(self._by_concept)
+        base_pk = max(2, int(probe_k if probe_k is not None else max(self.bucket_probe_k, 16)))
+        cur_pk = min(self.num_subkeys, base_pk)
+        sparse_cap = max(k_lim * 4, int(self.virtual_slots * 0.015))
+        max_scan_rows = min(occupied_total, max(32, sparse_cap))
+        target_candidates = min(max_scan_rows, max(k_lim * 4, 32))
+
+        s_left = self._c1 @ q_u[: self.half_dim]
+        s_right = self._c2 @ q_u[self.half_dim :]
+        order_l = np.argsort(s_left)[::-1]
+        order_r = np.argsort(s_right)[::-1]
+
         seen: set[str] = set()
+        probed_slots: set[int] = set()
         scored: list[MemoryLookupHit] = []
         scanned = 0
-        for sid in cand_slots:
-            bucket = self._buckets.get(sid)
-            if not bucket:
-                continue
-            for rec in bucket:
-                if rec.concept_id in seen:
+
+        while True:
+            tl = order_l[:cur_pk]
+            tr = order_r[:cur_pk]
+            grid = s_left[tl][:, None] + s_right[tr][None, :]
+            slots_flat = (tl.astype(np.int64)[:, None] * self.num_subkeys + tr.astype(np.int64)[None, :]).ravel()
+            pair_order = np.argsort(grid.ravel())[::-1]
+            for pos in pair_order:
+                sid = int(slots_flat[pos])
+                if sid in probed_slots:
                     continue
-                seen.add(rec.concept_id)
-                scanned += 1
-                k_dec = unpack_ternary_5in1(rec.packed_key, (self.key_dim,)).astype(np.float32) * rec.key_scale
-                kn = float(np.linalg.norm(k_dec))
-                sim = float(np.dot(q_u, k_dec) / kn) if kn > 1e-8 else 0.0
-                v_dec = unpack_ternary_5in1(rec.packed_value, (self.value_dim,)).astype(np.float32) * rec.value_scale
-                scored.append(
-                    MemoryLookupHit(
-                        slot_id=rec.slot_id,
-                        concept_id=rec.concept_id,
-                        similarity=round(sim, 5),
-                        value_vec=v_dec,
-                        metadata=dict(rec.metadata or {}),
+                probed_slots.add(sid)
+                bucket = self._buckets.get(sid)
+                if not bucket:
+                    continue
+                for rec in bucket:
+                    if rec.concept_id in seen:
+                        continue
+                    seen.add(rec.concept_id)
+                    scanned += 1
+                    k_dec = unpack_ternary_5in1(rec.packed_key, (self.key_dim,)).astype(np.float32) * rec.key_scale
+                    kn = float(np.linalg.norm(k_dec))
+                    sim = float(np.dot(q_u, k_dec) / kn) if kn > 1e-8 else 0.0
+                    v_dec = unpack_ternary_5in1(rec.packed_value, (self.value_dim,)).astype(np.float32) * rec.value_scale
+                    scored.append(
+                        MemoryLookupHit(
+                            slot_id=rec.slot_id,
+                            concept_id=rec.concept_id,
+                            similarity=round(sim, 5),
+                            value_vec=v_dec,
+                            metadata=dict(rec.metadata or {}),
+                        )
                     )
-                )
+                    if scanned >= max_scan_rows:
+                        break
+                if scanned >= max_scan_rows:
+                    break
+            if scanned >= target_candidates or scanned >= max_scan_rows or cur_pk >= self.num_subkeys:
+                break
+            cur_pk = min(self.num_subkeys, max(cur_pk * 2, cur_pk + 8))
+
         scored.sort(key=lambda h: h.similarity, reverse=True)
         return MemoryQueryResult(
-            hits=tuple(scored[: max(1, int(top_k))]),
+            hits=tuple(scored[:k_lim]),
             slots_scanned=scanned,
             total_virtual_slots=self.virtual_slots,
             scan_fraction=round(scanned / max(1, self.virtual_slots), 6),
@@ -966,39 +995,65 @@ class MmapMemoryShard:
         k_vec, v_vec, info = self._read_row(row_idx)
         return k_vec, v_vec, flags, info
 
-    def query(self, key_vec: np.ndarray, *, top_k: int = 5, probe_k: int = 8) -> MemoryQueryResult:
-        """On-demand zero-copy ``mmap`` lookup touching ONLY candidate product-key pages."""
+    def query(self, key_vec: np.ndarray, *, top_k: int = 5, probe_k: int = 16) -> MemoryQueryResult:
+        """On-demand zero-copy ``mmap`` lookup with full Cartesian probing and bounded adaptive widening."""
         q = np.asarray(key_vec, dtype=np.float32).ravel()
         qn = float(np.linalg.norm(q))
         if qn < 1e-8 or self.occupied_slots == 0 or self._mm is None:
             return MemoryQueryResult((), 0, self.virtual_slots, 0.0)
         q_u = q / qn
-        pk = min(self.num_subkeys, max(2, int(probe_k)))
+        k_lim = max(1, int(top_k))
+        cur_pk = min(self.num_subkeys, max(2, int(probe_k)))
+        sparse_cap = max(k_lim * 4, int(self.virtual_slots * 0.015))
+        max_scan_rows = min(self.occupied_slots, max(32, sparse_cap))
+        target_candidates = min(max_scan_rows, max(k_lim * 4, 32))
+
         s_left = self._c1 @ q_u[: self.half_dim]
         s_right = self._c2 @ q_u[self.half_dim :]
-        top_l = np.argpartition(s_left, -pk)[-pk:]
-        top_r = np.argpartition(s_right, -pk)[-pk:]
-        pairs = sorted(
-            ((float(s_left[i]) + float(s_right[j]), int(i) * self.num_subkeys + int(j)) for i in top_l for j in top_r),
-            key=lambda item: item[0],
-            reverse=True,
-        )
+        order_l = np.argsort(s_left)[::-1]
+        order_r = np.argsort(s_right)[::-1]
+
+        probed_slots: set[int] = set()
+        seen_rows: set[int] = set()
         scanned = 0
         scored: list[tuple[float, int, int]] = []
-        for _sc, sid in pairs[: pk * 2]:
-            row_list = (
-                self._slot_to_rows.get(sid, ())
-                if (self.version == SDMEM_VERSION_V1 and self._slot_to_rows is not None)
-                else self._rows_for_slot_v2(sid)
-            )
-            for row_idx in row_list:
-                scanned += 1
-                row_sid, k_vec = self._read_key_only(row_idx)
-                kn = float(np.linalg.norm(k_vec))
-                sim = float(np.dot(q_u, k_vec) / kn) if kn > 1e-8 else 0.0
-                scored.append((sim, row_sid, row_idx))
+
+        while True:
+            tl = order_l[:cur_pk]
+            tr = order_r[:cur_pk]
+            grid = s_left[tl][:, None] + s_right[tr][None, :]
+            slots_flat = (tl.astype(np.int64)[:, None] * self.num_subkeys + tr.astype(np.int64)[None, :]).ravel()
+            pair_order = np.argsort(grid.ravel())[::-1]
+            for pos in pair_order:
+                sid = int(slots_flat[pos])
+                if sid in probed_slots:
+                    continue
+                probed_slots.add(sid)
+                row_list = (
+                    self._slot_to_rows.get(sid, ())
+                    if (self.version == SDMEM_VERSION_V1 and self._slot_to_rows is not None)
+                    else self._rows_for_slot_v2(sid)
+                )
+                if not row_list:
+                    continue
+                for row_idx in row_list:
+                    if row_idx in seen_rows:
+                        continue
+                    seen_rows.add(row_idx)
+                    scanned += 1
+                    row_sid, k_vec = self._read_key_only(row_idx)
+                    kn = float(np.linalg.norm(k_vec))
+                    sim = float(np.dot(q_u, k_vec) / kn) if kn > 1e-8 else 0.0
+                    scored.append((sim, row_sid, row_idx))
+                    if scanned >= max_scan_rows:
+                        break
+                if scanned >= max_scan_rows:
+                    break
+            if scanned >= target_candidates or scanned >= max_scan_rows or cur_pk >= self.num_subkeys:
+                break
+            cur_pk = min(self.num_subkeys, max(cur_pk * 2, cur_pk + 8))
+
         scored.sort(key=lambda item: item[0], reverse=True)
-        k_lim = max(1, int(top_k))
         hits: list[MemoryLookupHit] = []
         for sim, row_sid, row_idx in scored[:k_lim]:
             v_vec, meta = self._read_value_and_meta(row_idx)
@@ -1018,7 +1073,7 @@ class MmapMemoryShard:
             scan_fraction=round(scanned / max(1, self.virtual_slots), 6),
         )
 
-    def query_text(self, text: str, *, top_k: int = 5, probe_k: int = 8) -> MemoryQueryResult:
+    def query_text(self, text: str, *, top_k: int = 5, probe_k: int = 16) -> MemoryQueryResult:
         return self.query(_hash_vec(text, self.key_dim, salt=b"sd-pkkey"), top_k=top_k, probe_k=probe_k)
 
 

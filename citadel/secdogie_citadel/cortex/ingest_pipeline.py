@@ -54,6 +54,9 @@ from .memory_layer import (
 from .provenance import (
     TAINT_LOCAL_PRIVATE,
     TAINT_NONE,
+    TAINT_SHADOW_ROLLOUT,
+    TAINT_UNTRUSTED_WEB,
+    EpistemicWriteBarrier,
     ProofKind,
     VerifierAttestation,
     canonical_claim_hash,
@@ -487,6 +490,7 @@ def ingest_verifiable(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ident = _resolve_identity(identity_or_seed, out)
+    barrier = EpistemicWriteBarrier(ident, min_proof_kind=ProofKind.LOCAL_DETERMINISTIC)
     mix = parse_difficulty_mix(difficulty_mix)
     raw_items = _read_jsonl_records(inp)
 
@@ -558,12 +562,23 @@ def ingest_verifiable(
             rejected_failed += 1
             continue
 
+        source_taint = int(item.get("taint_flags", 0) or 0)
+        decision = barrier.evaluate_write(
+            claim_hash=att.claim_hash,
+            attestation=att,
+            source_taint=source_taint,
+        )
+        if not decision.allowed:
+            rejected_failed += 1
+            continue
+
         rec = dict(item)
         rec["id"] = str(item.get("id") or f"ver_{idx}")
         rec["difficulty"] = diff
         rec["verified_pass"] = True
         rec["action_summary"] = action_summary
         rec["attestation"] = att.to_dict()
+        rec["barrier_decision"] = decision.reason
         buckets[diff].append(rec)
 
     selected = _balance_difficulty_buckets(buckets, mix)
@@ -703,6 +718,7 @@ def ingest_trace_git(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ident = _resolve_identity(identity_or_seed, out)
+    barrier = EpistemicWriteBarrier(ident, min_proof_kind=ProofKind.LOCAL_DETERMINISTIC)
 
     log_proc = _git_run(repo, ["log", "--reverse", "--format=%H"])
     if log_proc.returncode != 0:
@@ -740,7 +756,16 @@ def ingest_trace_git(
             res_parent, _ = verify_command_hard(cmd, cwd=p_dir, timeout_s=10.0)
             res_child, att_child = verify_command_hard(cmd, cwd=c_dir, timeout_s=10.0, identity_or_seed=ident)
 
+            barrier_ok = False
             if (not res_parent.passed) and res_child.passed and att_child is not None:
+                b_dec = barrier.evaluate_write(
+                    claim_hash=att_child.claim_hash,
+                    attestation=att_child,
+                    source_taint=TAINT_NONE,
+                )
+                barrier_ok = b_dec.allowed
+
+            if barrier_ok and att_child is not None:
                 p_hash_in = {f: p_files.get(f, b"").decode("utf-8", errors="replace") for f in sorted(changed_py)}
                 c_hash_in = {f: c_files.get(f, b"").decode("utf-8", errors="replace") for f in sorted(changed_py)}
                 state_t_hash = canonical_claim_hash(p_hash_in)
@@ -884,6 +909,23 @@ def _canonical_content_hash(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _detect_external_source_taint(item: Mapping[str, Any]) -> int:
+    """Detect untrusted web or shadow-rollout taint bits without regex (Red Line R2)."""
+    taint = int(item.get("taint_flags", 0) or 0)
+    if int(item.get("taint_local_private", 0) or 0) == 1:
+        taint |= TAINT_LOCAL_PRIVATE
+    src = str(item.get("source") or item.get("origin") or "").strip().lower()
+    if (
+        bool(item.get("untrusted"))
+        or bool(item.get("url"))
+        or src in ("web", "crawl", "scrape", "http", "https", "untrusted_web", "external_web")
+    ):
+        taint |= TAINT_UNTRUSTED_WEB
+    if src in ("shadow", "shadow_rollout", "dmn_shadow"):
+        taint |= TAINT_SHADOW_ROLLOUT
+    return taint
+
+
 def ingest_textbook(
     input_path: str | Path,
     out_dir: str | Path,
@@ -891,18 +933,35 @@ def ingest_textbook(
     dedup: bool = True,
     drop_truncated: bool = True,
     basis_path: str | Path | None = None,
+    identity_or_seed: Any | None = None,
+    strict_barrier: bool = False,
     hlc_ts: int | None = None,
 ) -> IngestManifest:
-    """Track 2: Dedup + truncation hygiene + pixel strip + frozen 16K projection -> public SDMEM001."""
+    """Track 2: Dedup + truncation hygiene + pixel strip + EpistemicWriteBarrier -> SDMEM001.
+
+    Every candidate passes through ``EpistemicWriteBarrier`` before durable ``SDMEM001`` commit:
+    - Records with a valid HKDF ``VerifierAttestation`` (either supplied and matching ``c_hash``
+      or freshly issued by deterministic ``verify_ast_hard`` for Python code) are admitted clean
+      (``flags=TAINT_NONE``) when the write barrier allows them.
+    - Records carrying untrusted web markers (``url`` / ``source="web"`` / ``TAINT_UNTRUSTED_WEB``),
+      ``TAINT_SHADOW_ROLLOUT``, private taint on a public track, or a forged/mismatched attestation
+      fail closed via ``EpistemicWriteBarrier`` (``rejected_verifier_failed += 1``).
+    - Unverified prose without deterministic proof NEVER receives ``TAINT_NONE``: under
+      ``strict_barrier=True`` it is rejected fail-closed; otherwise it is quarantined with
+      ``flags=TAINT_UNTRUSTED_WEB`` and ``verified=False`` in metadata.
+    """
     inp = Path(input_path)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    ident = _resolve_identity(identity_or_seed, out)
+    barrier = EpistemicWriteBarrier(ident, min_proof_kind=ProofKind.LOCAL_DETERMINISTIC)
     quantizer, _bp = _load_frozen_quantizer(basis_path)
     raw_items = _read_jsonl_records(inp)
 
     seen_hashes: set[str] = set()
     rejected_truncated = 0
     rejected_duplicate = 0
+    rejected_verifier_failed = 0
     pixel_stripped_total = 0
     snrs: list[float] = []
 
@@ -937,26 +996,100 @@ def ingest_textbook(
                 continue
             seen_hashes.add(c_hash)
 
+            source_taint = _detect_external_source_taint(item)
+            if source_taint & TAINT_LOCAL_PRIVATE:
+                # Public textbook track refuses private-tainted items fail-closed (Red Line R5)
+                rejected_verifier_failed += 1
+                continue
+
+            att: VerifierAttestation | None = None
+            expected_claim_hash = c_hash
+            explicit_att = item.get("attestation")
+            if explicit_att is not None:
+                if isinstance(explicit_att, VerifierAttestation):
+                    att = explicit_att
+                elif isinstance(explicit_att, Mapping):
+                    try:
+                        att = VerifierAttestation.from_dict(explicit_att)
+                    except (KeyError, ValueError, TypeError):
+                        rejected_verifier_failed += 1
+                        continue
+                else:
+                    rejected_verifier_failed += 1
+                    continue
+            elif kind == "code":
+                assertions = item.get("assertions") or ()
+                ast_res, ast_att = verify_ast_hard(
+                    text,
+                    [str(a) for a in assertions] if isinstance(assertions, list) else (),
+                    identity_or_seed=ident,
+                    taint_flags=source_taint,
+                    require_assertions=False,
+                )
+                if ast_res.passed and ast_att is not None:
+                    att = ast_att
+                    expected_claim_hash = canonical_claim_hash(
+                        {
+                            "kind": "ast_hard",
+                            "code": text,
+                            "assertions": [str(a) for a in assertions] if isinstance(assertions, list) else [],
+                        }
+                    )
+
+            decision = barrier.evaluate_write(
+                claim_hash=expected_claim_hash,
+                attestation=att,
+                source_taint=source_taint,
+            )
+
+            if decision.allowed:
+                record_flags = int(decision.taint_flags) & ~TAINT_UNTRUSTED_WEB
+                epistemic_status = "verified"
+                verified_flag = True
+            else:
+                # Fail-closed on shadow rollouts, explicit untrusted web sources, forged attestations,
+                # or strict barrier enforcement.
+                if (
+                    strict_barrier
+                    or explicit_att is not None
+                    or bool(source_taint & (TAINT_SHADOW_ROLLOUT | TAINT_UNTRUSTED_WEB))
+                    or kind == "code"
+                ):
+                    rejected_verifier_failed += 1
+                    continue
+                # Unverified non-code prose NEVER enters SDMEM001 with TAINT_NONE: quarantine it.
+                record_flags = TAINT_UNTRUSTED_WEB
+                epistemic_status = "unverified_quarantined"
+                verified_flag = False
+
             vec = quantizer.project_text_16k(text)
             snr = _compute_vec_16k_snr(quantizer, vec)
             snrs.append(snr)
 
             concept_id = str(item.get("id") or f"tb_{idx}_{c_hash[:8]}")
+            meta: dict[str, Any] = {
+                "track": "textbook",
+                "taint_local_private": 0,
+                "taint_flags": record_flags,
+                "epistemic_status": epistemic_status,
+                "verified": verified_flag,
+                "barrier_decision": decision.reason,
+                "proof_kind": int(decision.proof_kind),
+                "content_sha256": c_hash,
+                "snr_16k": round(snr, 6),
+                "basis_sha256": quantizer.basis_sha256,
+                "char_len": len(text),
+            }
+            if att is not None and decision.allowed:
+                meta["attestation"] = att.to_dict()
+
             writer.write_record(
                 concept_id=concept_id,
                 key_vec=vec,
                 value_vec=vec,
-                salience=1.0,
-                flags=TAINT_NONE,
-                metadata={
-                    "track": "textbook",
-                    "taint_local_private": 0,
-                    "taint_flags": TAINT_NONE,
-                    "content_sha256": c_hash,
-                    "snr_16k": round(snr, 6),
-                    "basis_sha256": quantizer.basis_sha256,
-                    "char_len": len(text),
-                },
+                salience=1.0 if verified_flag else 0.5,
+                flags=record_flags,
+                metadata=meta,
             )
             accepted += 1
         entry = writer.finalize()
@@ -972,7 +1105,7 @@ def ingest_textbook(
         accepted_count=accepted,
         rejected_truncated=rejected_truncated,
         rejected_duplicate=rejected_duplicate,
-        rejected_verifier_failed=0,
+        rejected_verifier_failed=rejected_verifier_failed,
         difficulty_histogram={"easy": 0, "med": accepted, "hard": 0},
         avg_16k_snr=avg_snr,
         shard_sha256=entry.sha256,
@@ -1007,6 +1140,7 @@ def ingest_private(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ident = _resolve_identity(identity_or_seed, out)
+    barrier = EpistemicWriteBarrier(ident, min_proof_kind=ProofKind.LOCAL_VERIFIED)
     quantizer, _bp = _load_frozen_quantizer(basis_path)
     raw_items = _read_jsonl_records(inp)
 
@@ -1023,6 +1157,7 @@ def ingest_private(
 
     accepted = 0
     rejected_truncated = 0
+    rejected_verifier_failed = 0
     pixel_stripped_total = 0
     snrs: list[float] = []
     now_ms = int(time.time() * 1000) if hlc_ts is None else int(hlc_ts)
@@ -1053,6 +1188,15 @@ def ingest_private(
                 hlc_ts=now_ms + idx,
                 verifier_id="ingest_private_local",
             )
+            source_taint = _detect_external_source_taint(item) | TAINT_LOCAL_PRIVATE
+            b_dec = barrier.evaluate_write(
+                claim_hash=c_hash,
+                attestation=att,
+                source_taint=source_taint,
+            )
+            if not b_dec.allowed:
+                rejected_verifier_failed += 1
+                continue
             _slot, anchor = anchor_store.remember_text(
                 text,
                 modality=MODALITY_CONCEPT if item.get("kind") == "concept" else MODALITY_EPISODE,
@@ -1096,7 +1240,7 @@ def ingest_private(
         accepted_count=accepted,
         rejected_truncated=rejected_truncated,
         rejected_duplicate=0,
-        rejected_verifier_failed=0,
+        rejected_verifier_failed=rejected_verifier_failed,
         difficulty_histogram={"easy": 0, "med": accepted, "hard": 0},
         avg_16k_snr=avg_snr,
         shard_sha256=entry.sha256,

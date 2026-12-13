@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import signal
 import sys
 import threading
@@ -27,6 +28,9 @@ from secdogie_citadel.cortex import (
     MODALITY_EPISODE,
     MODALITY_SLEEP_CONSOLIDATED,
     RESEARCH_ROLES,
+    TAINT_NONE,
+    TAINT_SHADOW_ROLLOUT,
+    TAINT_UNTRUSTED_WEB,
     VALID_TRACK_FILTERS,
     AutonomousDiscoveryEngine,
     BeliefEntry,
@@ -38,6 +42,7 @@ from secdogie_citadel.cortex import (
     DiscoverySeed,
     DiscoveryTickReport,
     DynamicSocraticArcGate,
+    EpistemicWriteBarrier,
     FrontierReasoningResult,
     FrontierTask,
     HippocampalAnchor,
@@ -48,6 +53,7 @@ from secdogie_citadel.cortex import (
     MeshDiscoveryReport,
     MeshResearchReport,
     MultiShardMemoryPool,
+    ProofKind,
     RecurrentPeerCortex,
     ResearchAgenda,
     ResearchCampaignReport,
@@ -56,6 +62,8 @@ from secdogie_citadel.cortex import (
     RVQ16KQuantizer,
     SelfModel,
     UnifiedFrontierReasoner,
+    VerifierAttestation,
+    canonical_claim_hash,
     crc16_ccitt,
     format_discovery_proactive_message,
     format_research_brief,
@@ -75,7 +83,13 @@ from .genesis_bootstrap import (
 )
 from .hlc import HybridLogicalClock, MergeReport, MerkleAnchorDAG
 from .local_api import DEFAULT_LOCAL_API_HOST, DEFAULT_LOCAL_API_PORT, LocalLifeBridge
-from .pulse import CognitiveMode, StatePulse
+from .pulse import (
+    CalibrationReport,
+    CognitiveMode,
+    MetacognitiveCalibrator,
+    SelfStateVectorV1,
+    StatePulse,
+)
 from .utterance_gate import (
     ProactiveEvent,
     ProactiveUtteranceScheduler,
@@ -83,6 +97,147 @@ from .utterance_gate import (
     UtteranceDecision,
     UtteranceGate,
 )
+
+UNVERIFIED_ANCHOR_INITIAL_CONFIDENCE = 4
+CORROBORATED_ANCHOR_MAX_CONFIDENCE = 11
+VERIFIED_ANCHOR_CONFIDENCE = 13
+
+
+class _OnlineSurpriseStats:
+    """Welford online mean/variance estimator producing signed z-scores without truncating negatives."""
+
+    def __init__(self, *, prior_mean: float = 0.0, prior_std: float = 0.25) -> None:
+        self.count: int = 0
+        self.mean: float = float(prior_mean)
+        self._m2: float = 0.0
+        self._prior_std: float = max(1e-3, float(prior_std))
+
+    def update_and_zscore(self, value: float) -> float:
+        x = float(value)
+        if self.count < 2:
+            z = (x - self.mean) / self._prior_std
+        else:
+            std = max(1e-3, math.sqrt(self._m2 / float(self.count - 1)))
+            z = (x - self.mean) / std
+        self.count += 1
+        delta = x - self.mean
+        self.mean += delta / float(self.count)
+        delta2 = x - self.mean
+        self._m2 += delta * delta2
+        return max(-16.0, min(16.0, z))
+
+
+class ModeHysteresisController:
+    """Dual-threshold hysteresis controller across ``TASK_POSITIVE``, ``DMN``, and ``SYNTHETIC_SLEEP``.
+
+    Uses asymmetric enter/exit thresholds (``task_enter_threshold > task_exit_threshold`` and
+    ``sleep_enter_threshold > sleep_exit_threshold``) plus minimum dwell time and smooth
+    consolidation-debt pressure decay so:
+    - Boundary-zone load fluctuations inside ``(task_exit_threshold, task_enter_threshold)``
+      do not cause rapid mode thrashing between ``TASK_POSITIVE`` and ``DMN``.
+    - Elevated consolidation debt sustains multi-tick ``SYNTHETIC_SLEEP`` until sleep pressure
+      drains below ``sleep_exit_threshold`` instead of hard-resetting after a single tick.
+    """
+
+    def __init__(
+        self,
+        *,
+        initial_mode: CognitiveMode = CognitiveMode.DMN,
+        sleep_after_idle_ticks: int = 5,
+        task_enter_threshold: float = 0.60,
+        task_exit_threshold: float = 0.30,
+        sleep_enter_threshold: float = 1.00,
+        sleep_exit_threshold: float = 0.35,
+        sleep_decay_per_tick: float = 0.70,
+        min_sleep_ticks: int = 1,
+    ) -> None:
+        if task_exit_threshold >= task_enter_threshold:
+            raise ValueError("task_exit_threshold must be strictly less than task_enter_threshold")
+        if sleep_exit_threshold >= sleep_enter_threshold:
+            raise ValueError("sleep_exit_threshold must be strictly less than sleep_enter_threshold")
+        self.mode: CognitiveMode = initial_mode
+        self.sleep_after_idle_ticks: int = max(1, int(sleep_after_idle_ticks))
+        self.task_enter_threshold: float = float(task_enter_threshold)
+        self.task_exit_threshold: float = float(task_exit_threshold)
+        self.sleep_enter_threshold: float = float(sleep_enter_threshold)
+        self.sleep_exit_threshold: float = float(sleep_exit_threshold)
+        self.sleep_decay_per_tick: float = max(0.05, float(sleep_decay_per_tick))
+        self.min_sleep_ticks: int = max(1, int(min_sleep_ticks))
+        self.task_pressure: float = 1.0 if initial_mode is CognitiveMode.TASK_POSITIVE else 0.0
+        self.sleep_pressure: float = 0.0
+        self.ticks_in_mode: int = 0
+        self.idle_ticks: int = 0
+        self.env_stats = _OnlineSurpriseStats(prior_mean=0.2, prior_std=0.25)
+        self.mem_stats = _OnlineSurpriseStats(prior_mean=0.1, prior_std=0.25)
+        self.user_stats = _OnlineSurpriseStats(prior_mean=0.2, prior_std=0.25)
+
+    def _set_mode(self, new_mode: CognitiveMode) -> CognitiveMode:
+        if new_mode is not self.mode:
+            self.mode = new_mode
+            self.ticks_in_mode = 1
+        else:
+            self.ticks_in_mode += 1
+        return self.mode
+
+    def step(
+        self,
+        *,
+        human_called: bool = False,
+        has_pending_goals: bool = False,
+        force_sleep: bool = False,
+        working_load: float | None = None,
+        consolidation_debt: float = 0.0,
+    ) -> CognitiveMode:
+        """Advance hysteresis state by one micro-cycle and return the selected ``CognitiveMode``."""
+        if working_load is not None:
+            eff_load = max(0.0, min(1.0, float(working_load)))
+        elif human_called or has_pending_goals:
+            eff_load = 1.0
+        else:
+            eff_load = 0.0
+        self.task_pressure = eff_load
+
+        if force_sleep:
+            self.idle_ticks = 0
+            self.sleep_pressure = max(self.sleep_enter_threshold, self.sleep_pressure + max(0.0, float(consolidation_debt)))
+            self._set_mode(CognitiveMode.SYNTHETIC_SLEEP)
+            self.sleep_pressure = max(0.0, self.sleep_pressure - self.sleep_decay_per_tick)
+            return self.mode
+
+        # External task demand overrides DMN/SLEEP when crossing task_enter_threshold
+        if human_called or has_pending_goals or eff_load >= self.task_enter_threshold:
+            self.idle_ticks = 0
+            self.sleep_pressure = max(0.0, self.sleep_pressure * 0.5)
+            return self._set_mode(CognitiveMode.TASK_POSITIVE)
+
+        # Hysteresis hold inside TASK_POSITIVE deadband (task_exit_threshold < load < task_enter_threshold)
+        if self.mode is CognitiveMode.TASK_POSITIVE and eff_load > self.task_exit_threshold:
+            self.idle_ticks = 0
+            return self._set_mode(CognitiveMode.TASK_POSITIVE)
+
+        # Hysteresis hold inside SYNTHETIC_SLEEP until min_sleep_ticks satisfied AND sleep_pressure <= sleep_exit_threshold
+        if self.mode is CognitiveMode.SYNTHETIC_SLEEP:
+            if self.ticks_in_mode < self.min_sleep_ticks or self.sleep_pressure > self.sleep_exit_threshold:
+                self._set_mode(CognitiveMode.SYNTHETIC_SLEEP)
+                self.sleep_pressure = max(0.0, self.sleep_pressure - self.sleep_decay_per_tick)
+                return self.mode
+            # Sleep pressure drained below exit threshold -> return cleanly to DMN
+            self.sleep_pressure = 0.0
+            self.idle_ticks = 1
+            return self._set_mode(CognitiveMode.DMN)
+
+        # Idle tick in DMN (or exiting TASK_POSITIVE): accumulate sleep pressure smoothly
+        step_inc = self.sleep_enter_threshold / float(self.sleep_after_idle_ticks + 1)
+        debt_inc = max(0.0, float(consolidation_debt))
+        next_pressure = self.sleep_pressure + step_inc + debt_inc
+        if next_pressure + 1e-9 >= self.sleep_enter_threshold:
+            self.idle_ticks = 0
+            self.sleep_pressure = max(0.0, next_pressure - self.sleep_decay_per_tick)
+            return self._set_mode(CognitiveMode.SYNTHETIC_SLEEP)
+
+        self.sleep_pressure = next_pressure
+        self.idle_ticks += 1
+        return self._set_mode(CognitiveMode.DMN)
 
 
 @dataclass
@@ -197,7 +352,11 @@ class LifeDaemon:
         self.memory_pool = memory_pool if memory_pool is not None else MultiShardMemoryPool()
         self.ppr_graph = HippoPPRGraph()
 
-        self.mode: CognitiveMode = CognitiveMode.DMN
+        self.mode_controller = ModeHysteresisController(
+            initial_mode=CognitiveMode.DMN,
+            sleep_after_idle_ticks=self.cfg.sleep_after_idle_ticks,
+        )
+        self.mode: CognitiveMode = self.mode_controller.mode
         self.cycle_count: int = 0
         self.idle_ticks: int = 0
         self.sleep_cycles: int = 0
@@ -207,6 +366,10 @@ class LifeDaemon:
         self._proactive_seq: int = 0
         self._proactive_records: list[dict[str, object]] = []
         self._anchor_texts: dict[str, str] = {}
+        self._anchor_corroborations: dict[str, int] = {}
+        self._anchor_confidence: dict[str, int] = {}
+        self.write_barrier = EpistemicWriteBarrier(self.identity, min_proof_kind=ProofKind.LOCAL_DETERMINISTIC)
+        self.calibrator = MetacognitiveCalibrator()
         self.genesis: GenesisBootstrapper | None = None
         self.local_api: LocalLifeBridge | None = None
         self._load_last_record()
@@ -225,6 +388,7 @@ class LifeDaemon:
             node_id=self.cfg.node_id,
             self_model=self.self_model,
             socratic_gate=self.socratic_gate,
+            calibrator=self.calibrator,
         )
         self.fork_manager = ConsciousnessForkManager(
             node_id=self.cfg.node_id,
@@ -1378,13 +1542,51 @@ class LifeDaemon:
             )
         )
 
+    def calibration_report(self, *, calibrated: bool = True) -> CalibrationReport:
+        """Return live system-level ECE/Brier metrics from ``MetacognitiveCalibrator``."""
+        with self._lock:
+            return self.calibrator.report(calibrated=calibrated)
+
     def _record_anchor(
         self,
         text: str,
         *,
         modality: int = MODALITY_EPISODE,
         consolidation: int = 1,
+        verified: bool = False,
+        confidence: int | None = None,
+        attestation: VerifierAttestation | None = None,
+        source_taint: int = TAINT_NONE,
     ) -> tuple[str, HippocampalAnchor]:
+        norm_text = " ".join((text or "").strip().lower().split())
+        c_hash = canonical_claim_hash(norm_text)
+        eff_verified = bool(verified)
+
+        if attestation is not None or (source_taint & (TAINT_SHADOW_ROLLOUT | TAINT_UNTRUSTED_WEB)):
+            decision = self.write_barrier.evaluate_write(
+                claim_hash=canonical_claim_hash(text),
+                attestation=attestation,
+                source_taint=source_taint,
+            )
+            if decision.allowed:
+                eff_verified = True
+            elif source_taint & TAINT_SHADOW_ROLLOUT:
+                raise PermissionError(f"EpistemicWriteBarrier rejected shadow rollout anchor: {decision.reason}")
+
+        corrob = self._anchor_corroborations.get(c_hash, 0) + 1
+        self._anchor_corroborations[c_hash] = corrob
+
+        if confidence is not None:
+            eff_conf = max(0, min(15, int(confidence)))
+        elif eff_verified or modality == MODALITY_SLEEP_CONSOLIDATED:
+            eff_conf = VERIFIED_ANCHOR_CONFIDENCE
+        else:
+            # Unverified single utterance starts at low confidence (4/15) and only rises on recurrence
+            eff_conf = min(
+                CORROBORATED_ANCHOR_MAX_CONFIDENCE,
+                UNVERIFIED_ANCHOR_INITIAL_CONFIDENCE + 2 * (corrob - 1),
+            )
+
         epoch_6b = self.clock.tick()
         anc_tmp = self.quantizer.encode_text(
             text,
@@ -1395,7 +1597,7 @@ class LifeDaemon:
         anc = HippocampalAnchor(
             header_flags=pack_header_flags(
                 modality=modality,
-                confidence=13,
+                confidence=eff_conf,
                 consolidation=consolidation,
             ),
             rvq_codes=anc_tmp.rvq_codes,
@@ -1405,7 +1607,40 @@ class LifeDaemon:
         )
         aid, _ = self.dag.add_anchor(anc)
         self.anchor_store.append_anchor(anc)
+        self._anchor_confidence[aid] = eff_conf
         return aid, anc
+
+    def reinforce_anchor_confidence(
+        self,
+        text: str,
+        *,
+        attestation: VerifierAttestation | None = None,
+        verified: bool = False,
+        consolidation: int = 3,
+    ) -> tuple[str, HippocampalAnchor] | None:
+        """Promote an existing claim to verified high confidence only after barrier verification."""
+        with self._lock:
+            if attestation is not None:
+                dec = self.write_barrier.evaluate_write(
+                    claim_hash=canonical_claim_hash(text),
+                    attestation=attestation,
+                    source_taint=TAINT_NONE,
+                )
+                if not dec.allowed:
+                    return None
+                return self._record_anchor(
+                    text,
+                    modality=MODALITY_EPISODE,
+                    consolidation=consolidation,
+                    verified=True,
+                    attestation=attestation,
+                )
+            return self._record_anchor(
+                text,
+                modality=MODALITY_EPISODE,
+                consolidation=consolidation,
+                verified=bool(verified),
+            )
 
     def tick(
         self,
@@ -1414,6 +1649,8 @@ class LifeDaemon:
         force_sleep: bool = False,
         surprise_score: float = 0.0,
         surprise_insight: str = "",
+        working_load: float | None = None,
+        consolidation_debt: float = 0.0,
         persist: bool = True,
     ) -> MicroCycleReport:
         """Advance one continuous micro-cycle of consciousness (Task / DMN / Synthetic Sleep)."""
@@ -1423,6 +1660,8 @@ class LifeDaemon:
                 force_sleep=force_sleep,
                 surprise_score=surprise_score,
                 surprise_insight=surprise_insight,
+                working_load=working_load,
+                consolidation_debt=consolidation_debt,
                 persist=persist,
             )
 
@@ -1433,6 +1672,8 @@ class LifeDaemon:
         force_sleep: bool = False,
         surprise_score: float = 0.0,
         surprise_insight: str = "",
+        working_load: float | None = None,
+        consolidation_debt: float = 0.0,
         persist: bool = True,
     ) -> MicroCycleReport:
         t0 = time.perf_counter()
@@ -1472,20 +1713,31 @@ class LifeDaemon:
             self._research_spent_sec += rep.elapsed_ms / 1000.0
             return rep
 
-        if force_sleep or (not human_called and not self.pending_goals and self.idle_ticks >= self.cfg.sleep_after_idle_ticks):
-            # SYNTHETIC SLEEP: offline memory consolidation + DreamCoder Abstraction Sleep
-            self.mode = CognitiveMode.SYNTHETIC_SLEEP
+        next_mode = self.mode_controller.step(
+            human_called=human_called,
+            has_pending_goals=bool(self.pending_goals),
+            force_sleep=force_sleep,
+            working_load=working_load,
+            consolidation_debt=consolidation_debt,
+        )
+        self.mode = next_mode
+        self.idle_ticks = self.mode_controller.idle_ticks
+
+        if next_mode is CognitiveMode.SYNTHETIC_SLEEP:
+            # SYNTHETIC SLEEP: offline memory consolidation + DreamCoder Abstraction Sleep + Platt calibration
             from_sleep = True
             self.sleep_cycles += 1
-            self.idle_ticks = 0
             sensory = self.quantizer.project_text_16k(f"synthetic sleep cycle {self.sleep_cycles} anchors {len(self.dag)}")
             rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
             self._cortical_state = rec.state
             sleep_rep = self.abstractions.run_abstraction_sleep()
+            if self.calibrator.report(calibrated=False).count >= 2:
+                self.calibrator.fit_temperature()
             new_anchor_id, _ = self._record_anchor(
                 f"sleep-consolidation:{self.cfg.node_id}:cycle-{self.cycle_count}:abs-{len(self.abstractions)}",
                 modality=MODALITY_SLEEP_CONSOLIDATED,
                 consolidation=min(15, 4 + self.sleep_cycles),
+                verified=True,
             )
             if self.cfg.enable_autonomous_discovery and (
                 self.discovery_engine.pending_seeds or self.cfg.discovery_mine_when_no_seed
@@ -1539,18 +1791,22 @@ class LifeDaemon:
                     f"{sleep_rep.compression_ratio:.2f}x MDL"
                 )
                 eff_surprise = max(eff_surprise, min(0.98, self.gate.surprise_threshold + 0.12))
-        elif human_called or self.pending_goals:
+        elif next_mode is CognitiveMode.TASK_POSITIVE:
             # TASK-POSITIVE: active external goal execution or human reply/summon
-            self.mode = CognitiveMode.TASK_POSITIVE
-            self.idle_ticks = 0
             if human_called:
                 sensory = self.quantizer.project_text_16k(human_input)
                 rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
                 self._cortical_state = rec.state
-                new_anchor_id, _ = self._record_anchor(human_input, modality=MODALITY_EPISODE, consolidation=2)
+                # Single unverified user utterance enters at low initial confidence (4/15), elevating on corroboration/verification
+                new_anchor_id, _ = self._record_anchor(
+                    human_input,
+                    modality=MODALITY_EPISODE,
+                    consolidation=1,
+                    verified=False,
+                )
                 candidate_speech = f"已接入脉络（{rec.steps_taken} 轮稀疏回路收敛，30B 锚点 {new_anchor_id[:8]}）。"
                 provenance = "实时双向对话"
-            else:
+            elif self.pending_goals:
                 goal = self.pending_goals.pop(0)
                 sensory = self.quantizer.project_text_16k(goal.description)
                 rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
@@ -1562,6 +1818,7 @@ class LifeDaemon:
                     f"goal:{goal.goal_id}:{goal.description}",
                     modality=MODALITY_EPISODE,
                     consolidation=3 if goal.verified else 1,
+                    verified=bool(goal.verified),
                 )
                 if risk_score >= self.gate.sure_at:
                     candidate_speech = f"风险越界拦截（{goal.goal_id}）：{goal.description}"
@@ -1573,10 +1830,13 @@ class LifeDaemon:
                     summary = goal.verification_summary or goal.description
                     candidate_speech = f"目标 {goal.goal_id} 已验证通过：{summary}"
                     provenance = f"已验证里程碑 · {goal.goal_id}"
+            else:
+                # Hysteresis-held TASK_POSITIVE under sustained working_load inside deadband
+                sensory = self.quantizer.project_text_16k(f"task-hold:{self.cfg.node_id}:{self.cycle_count}")
+                rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=4)
+                self._cortical_state = rec.state
         else:
             # DEFAULT MODE NETWORK (DMN): silent introspection; bounded autonomous discovery when seeded
-            self.mode = CognitiveMode.DMN
-            self.idle_ticks += 1
             sensory = self.quantizer.project_text_16k(f"dmn-introspect:{self.cfg.node_id}:{self.cycle_count}")
             rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=4)
             self._cortical_state = rec.state
@@ -1659,11 +1919,34 @@ class LifeDaemon:
         if event is not None and persist:
             self._append_proactive_log(event)
 
+        cal_rep = self.calibrator.report(calibrated=True)
+        live_conf = cal_rep.mean_confidence if cal_rep.count > 0 else 0.5
+        s_env_z = self.mode_controller.env_stats.update_and_zscore(eff_surprise)
+        s_mem_z = self.mode_controller.mem_stats.update_and_zscore(
+            float(len(sleep_rep.new_primitives)) if sleep_rep is not None else (0.5 if new_anchor_id else 0.0)
+        )
+        s_user_z = self.mode_controller.user_stats.update_and_zscore(1.0 if human_called else 0.0)
+        root_8b = self.dag.root_hash_bytes()
+        self_state = SelfStateVectorV1.from_zscores(
+            mode=self.mode,
+            energy_budget=max(0.0, min(1.0, 1.0 - 0.5 * self.mode_controller.sleep_pressure)),
+            surprise_env_z=s_env_z,
+            surprise_mem_z=s_mem_z,
+            surprise_user_z=s_user_z,
+            confidence=live_conf,
+            novelty=max(0.0, min(1.0, eff_surprise)),
+            working_load=self.mode_controller.task_pressure,
+            flags=1 if cal_rep.count > 0 else 0,
+            active_goals=len(self.pending_goals),
+            cycle_epoch=self.cycle_count,
+            state_digest_8b=root_8b,
+        )
+
         pulse = StatePulse(
             node_id=self.cfg.node_id,
             mode=self.mode,
             hlc_6b=self.clock.tick(),
-            merkle_root_8b=self.dag.root_hash_bytes(),
+            merkle_root_8b=root_8b,
             cycle_count=self.cycle_count,
             active_neurons=self.cortex.peer.top_k,
             anchor_count=len(self.dag),
@@ -1671,6 +1954,7 @@ class LifeDaemon:
             peak_utilization_pct=self.cfg.peak_utilization_pct,
             offline_relay=self.cfg.offline_mode,
             genesis_status=self.genesis.status().to_pulse_status() if self.genesis is not None else None,
+            self_state=self_state,
         ).sign(self.identity)
 
         if persist:

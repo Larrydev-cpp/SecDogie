@@ -251,6 +251,8 @@ def _ingest(args) -> int:
             dedup=bool(args.dedup),
             drop_truncated=bool(args.drop_truncated),
             basis_path=args.basis,
+            identity_or_seed=ident,
+            strict_barrier=bool(getattr(args, "strict_barrier", False)),
         )
     elif track == "private":
         if not args.input:
@@ -409,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     ing.add_argument("--test-cmd", default=None, help="optional space-separated verifier command for trace track")
     ing.add_argument("--dedup", action="store_true", help="enable content-hash deduplication (textbook)")
     ing.add_argument("--drop-truncated", action="store_true", help="drop truncated/incomplete records (textbook)")
+    ing.add_argument("--strict-barrier", action="store_true", help="fail-closed reject unverified prose via EpistemicWriteBarrier (textbook)")
     ing.add_argument("--taint-local-private", action="store_true", help="mandatory local private taint bit (private)")
     ing.add_argument("--identity", default=None, help="persistent node Identity keyfile for HKDF attestations")
     ing.add_argument("--basis", default=None, help="optional path to frozen canonical_basis_16k.bin")

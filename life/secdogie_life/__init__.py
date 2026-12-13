@@ -12,7 +12,16 @@ from .ambient_stream import (
     classify_domain_category,
     find_forbidden_ambient_key,
 )
-from .daemon import LifeConfig, LifeDaemon, MicroCycleReport, PendingGoal, main
+from .daemon import (
+    UNVERIFIED_ANCHOR_INITIAL_CONFIDENCE,
+    VERIFIED_ANCHOR_CONFIDENCE,
+    LifeConfig,
+    LifeDaemon,
+    MicroCycleReport,
+    ModeHysteresisController,
+    PendingGoal,
+    main,
+)
 from .edge_bridge import EdgeBridgeError, EdgeSignalingClient
 from .genesis_bootstrap import (
     DEFAULT_DOMAINS,
@@ -72,6 +81,8 @@ __all__ = [
     "STATE_PULSE_MAGIC",
     "STATE_PULSE_MAX_BYTES",
     "STATE_PULSE_VERSION",
+    "UNVERIFIED_ANCHOR_INITIAL_CONFIDENCE",
+    "VERIFIED_ANCHOR_CONFIDENCE",
     "AdditiveTopologySummary",
     "AmbientStimulusPulse",
     "AmbientStreamAbsorber",
@@ -92,6 +103,7 @@ __all__ = [
     "MerkleAnchorDAG",
     "MetacognitiveCalibrator",
     "MicroCycleReport",
+    "ModeHysteresisController",
     "PendingGoal",
     "ProactiveEvent",
     "ProactiveUtteranceScheduler",
