@@ -38,7 +38,7 @@ from .episode_vsa import (
     decode_role,
     unbind_role,
 )
-from .hippocampus import ConcreteAnchor, ConcreteHit, slot_compatibility
+from .hippocampus import ConcreteAnchor, ConcreteHit, Hippocampus, Recall, slot_compatibility
 from .questions import QUESTIONS
 from .shard import (
     EXACT,
@@ -90,6 +90,18 @@ from .ternary_core import (
 )
 
 # isort: split
+from .basal_ganglia_gate import (
+    DEFAULT_THETA_TH,
+    DEFAULT_THETA_TONIC,
+    DEFAULT_WN_MIN,
+    AbstentionDecision,
+    AbstentionGate,
+    BasalGangliaGate,
+    BasalGangliaStepResult,
+    NeuromodulatoryState,
+    SlotGateState,
+    TDUpdateResult,
+)
 from .consciousness_fork import (
     MAX_FORK_SEED_BYTES,
     ConsciousnessFork,
@@ -147,6 +159,21 @@ from .frontier_reasoner import (
     UnifiedFrontierReasoner,
     encode_task_vector,
     extract_concept_tokens,
+)
+from .gauss_gate_core import (
+    MAX_DANGER_RANK_R,
+    MAX_MANIFOLD_DIM,
+    MAX_MANIFOLD_RANK_K,
+    CUSUMDecision,
+    GateAction,
+    GaussGateKernel,
+    GaussGateOutput,
+    LowRankGaussianManifold,
+    ManifoldScores,
+    OrthogonalExcessSteerer,
+    SteerResult,
+    StreamingCUSUMDetector,
+    project_16k_to_d,
 )
 from .hippo_ppr import (
     ConceptEdge,
@@ -238,11 +265,14 @@ from .provenance import (
     TAINT_NONE,
     TAINT_SHADOW_ROLLOUT,
     TAINT_UNTRUSTED_WEB,
+    EpistemicOrigin,
+    EpistemicViolationError,
     EpistemicWriteBarrier,
     ProofKind,
     VerifierAttestation,
     WriteBarrierDecision,
     canonical_claim_hash,
+    require_local_verified_origin,
 )
 from .research_station import (
     ALL_TRACKS,
@@ -629,4 +659,32 @@ __all__ = [
     "verify_grid_hypothesis",
     "verify_lean4_source",
     "verify_z3_smt2",
+    "AbstentionDecision",
+    "AbstentionGate",
+    "BasalGangliaGate",
+    "BasalGangliaStepResult",
+    "CUSUMDecision",
+    "DEFAULT_THETA_TH",
+    "DEFAULT_THETA_TONIC",
+    "DEFAULT_WN_MIN",
+    "EpistemicOrigin",
+    "EpistemicViolationError",
+    "GateAction",
+    "GaussGateKernel",
+    "GaussGateOutput",
+    "Hippocampus",
+    "LowRankGaussianManifold",
+    "MAX_DANGER_RANK_R",
+    "MAX_MANIFOLD_DIM",
+    "MAX_MANIFOLD_RANK_K",
+    "ManifoldScores",
+    "NeuromodulatoryState",
+    "OrthogonalExcessSteerer",
+    "Recall",
+    "SlotGateState",
+    "SteerResult",
+    "StreamingCUSUMDetector",
+    "TDUpdateResult",
+    "project_16k_to_d",
+    "require_local_verified_origin",
 ]

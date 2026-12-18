@@ -60,11 +60,12 @@ _PULSE_BODY_STRUCT = struct.Struct("<4sBB6s8sIIIHHBB")
 assert _PULSE_BODY_STRUCT.size == 38
 
 # SelfStateVectorV1: exact 32-byte compact metacognitive self-state vector.
-# Uses SIGNED int16 ('h') for surprise_{env,mem,user}_q8 so negative z-scores are preserved losslessly!
+# Uses SIGNED int16 ('h') for surprise_{env,mem,user}_q8 so negative z-scores are preserved losslessly,
+# plus full 16-bit ece_q16 and quarantine_count for Tonic DA neuromodulation!
 SELF_STATE_VECTOR_VERSION = 1
 SELF_STATE_VECTOR_SIZE = 32
-_SELF_STATE_BODY_STRUCT = struct.Struct("<BBHhhhHHHBHI8s")
-_SELF_STATE_FULL_STRUCT = struct.Struct("<BBHhhhHHHBHI8sB")
+_SELF_STATE_BODY_STRUCT = struct.Struct("<BBhhhHHHBBBBBI8s")
+_SELF_STATE_FULL_STRUCT = struct.Struct("<BBhhhHHHBBBBBI8sB")
 assert _SELF_STATE_BODY_STRUCT.size == 31
 assert _SELF_STATE_FULL_STRUCT.size == SELF_STATE_VECTOR_SIZE
 
@@ -103,17 +104,28 @@ def _encode_q16_unit(value: float) -> int:
     return int(round(clamped * 65535.0))
 
 
+def _encode_q8_unit_as_q16(value: float) -> int:
+    """Quantize unit scalar onto the exact 8-bit wire grid represented in Q16 (0..65535, step 257)."""
+    clamped = max(0.0, min(1.0, float(value)))
+    return int(round(clamped * 255.0)) * 257
+
+
+def _q16_to_u8(q16: int) -> int:
+    return max(0, min(255, int(round(max(0, min(65535, int(q16))) / 257.0))))
+
+
 def _decode_q16_unit(q16: int) -> float:
     return float(max(0, min(65535, int(q16)))) / 65535.0
 
 
 @dataclass(frozen=True)
 class SelfStateVectorV1:
-    """32-byte compact SDLP self-state vector (``<BBHhhhHHHBHI8sB``).
+    """32-byte compact SDLP self-state vector (``<BBhhhHHHBBBBBI8sB``).
 
     ``surprise_env_q8``, ``surprise_mem_q8``, and ``surprise_user_q8`` are **signed**
     int16 Q8.8 fixed-point z-scores (``[-128.0, +127.996]``) so below-mean negative
     z-scores are faithfully preserved and never truncated to 0.
+    Carries full 16-bit ``ece_q16`` and ``quarantine_count`` for live Tonic DA feedback.
     """
 
     version: int = SELF_STATE_VECTOR_VERSION
@@ -129,6 +141,8 @@ class SelfStateVectorV1:
     active_goals: int = 0
     cycle_epoch: int = 0
     state_digest_8b: bytes = b"\x00" * 8
+    ece_q16: int = 0
+    quarantine_count: int = 0
 
     def __post_init__(self) -> None:
         if len(self.state_digest_8b) != 8:
@@ -137,6 +151,10 @@ class SelfStateVectorV1:
             val = int(getattr(self, fname))
             if not (-32768 <= val <= 32767):
                 raise ValueError(f"{fname} out of signed int16 range: {val}")
+        if not (0 <= int(self.ece_q16) <= 65535):
+            raise ValueError(f"ece_q16 out of uint16 range: {self.ece_q16}")
+        if not (0 <= int(self.quarantine_count) <= 65535):
+            raise ValueError(f"quarantine_count out of uint16 range: {self.quarantine_count}")
 
     @classmethod
     def from_zscores(
@@ -154,21 +172,25 @@ class SelfStateVectorV1:
         active_goals: int = 0,
         cycle_epoch: int = 0,
         state_digest_8b: bytes = b"\x00" * 8,
+        ece: float = 0.0,
+        quarantine_count: int = 0,
     ) -> SelfStateVectorV1:
         return cls(
             version=SELF_STATE_VECTOR_VERSION,
             mode_code=_MODE_TO_CODE[mode],
-            energy_budget_q16=_encode_q16_unit(energy_budget),
+            energy_budget_q16=_encode_q8_unit_as_q16(energy_budget),
             surprise_env_q8=_encode_q8_signed(surprise_env_z),
             surprise_mem_q8=_encode_q8_signed(surprise_mem_z),
             surprise_user_q8=_encode_q8_signed(surprise_user_z),
             confidence_q16=_encode_q16_unit(confidence),
-            novelty_q16=_encode_q16_unit(novelty),
-            working_load_q16=_encode_q16_unit(working_load),
+            novelty_q16=_encode_q8_unit_as_q16(novelty),
+            working_load_q16=_encode_q8_unit_as_q16(working_load),
             flags=int(flags) & 0xFF,
-            active_goals=max(0, min(0xFFFF, int(active_goals))),
+            active_goals=max(0, min(0xFF, int(active_goals))),
             cycle_epoch=max(0, min(0xFFFFFFFF, int(cycle_epoch))),
             state_digest_8b=bytes(state_digest_8b),
+            ece_q16=_encode_q16_unit(ece),
+            quarantine_count=max(0, min(0xFFFF, int(quarantine_count))),
         )
 
     @property
@@ -196,6 +218,10 @@ class SelfStateVectorV1:
         return _decode_q16_unit(self.confidence_q16)
 
     @property
+    def ece(self) -> float:
+        return _decode_q16_unit(self.ece_q16)
+
+    @property
     def novelty(self) -> float:
         return _decode_q16_unit(self.novelty_q16)
 
@@ -207,15 +233,17 @@ class SelfStateVectorV1:
         body = _SELF_STATE_BODY_STRUCT.pack(
             int(self.version) & 0xFF,
             int(self.mode_code) & 0xFF,
-            int(self.energy_budget_q16) & 0xFFFF,
             int(self.surprise_env_q8),
             int(self.surprise_mem_q8),
             int(self.surprise_user_q8),
             int(self.confidence_q16) & 0xFFFF,
-            int(self.novelty_q16) & 0xFFFF,
-            int(self.working_load_q16) & 0xFFFF,
+            int(self.ece_q16) & 0xFFFF,
+            int(self.quarantine_count) & 0xFFFF,
+            _q16_to_u8(self.energy_budget_q16),
+            _q16_to_u8(self.novelty_q16),
+            _q16_to_u8(self.working_load_q16),
             int(self.flags) & 0xFF,
-            int(self.active_goals) & 0xFFFF,
+            max(0, min(0xFF, int(self.active_goals))),
             int(self.cycle_epoch) & 0xFFFFFFFF,
             bytes(self.state_digest_8b),
         )
@@ -231,13 +259,15 @@ class SelfStateVectorV1:
         (
             ver,
             mode_code,
-            energy_q16,
             s_env_q8,
             s_mem_q8,
             s_user_q8,
             conf_q16,
-            nov_q16,
-            load_q16,
+            ece_q16,
+            quarantine_count,
+            energy_u8,
+            nov_u8,
+            load_u8,
             flags,
             active_goals,
             cycle_epoch,
@@ -251,17 +281,19 @@ class SelfStateVectorV1:
         return cls(
             version=ver,
             mode_code=mode_code,
-            energy_budget_q16=energy_q16,
+            energy_budget_q16=energy_u8 * 257,
             surprise_env_q8=s_env_q8,
             surprise_mem_q8=s_mem_q8,
             surprise_user_q8=s_user_q8,
             confidence_q16=conf_q16,
-            novelty_q16=nov_q16,
-            working_load_q16=load_q16,
+            novelty_q16=nov_u8 * 257,
+            working_load_q16=load_u8 * 257,
             flags=flags,
             active_goals=active_goals,
             cycle_epoch=cycle_epoch,
             state_digest_8b=digest_8b,
+            ece_q16=ece_q16,
+            quarantine_count=quarantine_count,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -273,6 +305,9 @@ class SelfStateVectorV1:
             "surprise_mem_z": round(self.surprise_mem_z, 5),
             "surprise_user_z": round(self.surprise_user_z, 5),
             "confidence": round(self.confidence, 5),
+            "ece": round(self.ece, 5),
+            "ece_q16": int(self.ece_q16),
+            "quarantine_count": int(self.quarantine_count),
             "novelty": round(self.novelty, 5),
             "working_load": round(self.working_load, 5),
             "flags": int(self.flags),
@@ -284,7 +319,7 @@ class SelfStateVectorV1:
 
 @dataclass(frozen=True)
 class CalibrationReport:
-    """Quantitative metacognitive calibration metrics (ECE, Brier score, reliability bins)."""
+    """Quantitative metacognitive calibration metrics (ECE, Brier score, AURC, reliability bins)."""
 
     count: int
     ece: float
@@ -293,14 +328,32 @@ class CalibrationReport:
     empirical_accuracy: float
     temperature: float
     bins: tuple[dict[str, float | int], ...]
+    aurc: float = 0.0
+
+
+def _compute_aurc(probs: Sequence[float], labels: Sequence[int]) -> float:
+    """Compute Area Under Risk-Coverage Curve (AURC) for selective prediction / abstention."""
+    n = len(probs)
+    if n == 0:
+        return 0.0
+    order = sorted(range(n), key=lambda i: probs[i], reverse=True)
+    cum_errors = 0
+    area = 0.0
+    for rank, idx in enumerate(order, start=1):
+        if int(labels[idx]) == 0:
+            cum_errors += 1
+        risk_at_k = float(cum_errors) / float(rank)
+        area += risk_at_k / float(n)
+    return float(area)
 
 
 class MetacognitiveCalibrator:
-    """Tracks predicted confidence vs verified outcomes to compute and improve ECE/Brier."""
+    """Tracks predicted confidence vs verified outcomes to compute and improve ECE/Brier/AURC."""
 
-    def __init__(self, *, num_bins: int = 10, temperature: float = 1.0) -> None:
+    def __init__(self, *, num_bins: int = 10, temperature: float = 1.0, platt_bias: float = 0.0) -> None:
         self.num_bins = max(2, int(num_bins))
         self.temperature = max(0.1, float(temperature))
+        self.platt_bias = float(platt_bias)
         self._records: list[tuple[float, int]] = []
 
     def record(self, confidence: float, correct: bool) -> None:
@@ -308,20 +361,41 @@ class MetacognitiveCalibrator:
         self._records.append((p, 1 if correct else 0))
 
     @staticmethod
-    def _apply_temp(p: float, temp: float) -> float:
+    def _apply_temp(p: float, temp: float, bias: float = 0.0) -> float:
         import math
 
         clipped = max(1e-6, min(1.0 - 1e-6, float(p)))
         logit = math.log(clipped / (1.0 - clipped))
-        scaled = logit / max(0.05, float(temp))
+        scaled = (logit + float(bias)) / max(0.05, float(temp))
         scaled = max(-30.0, min(30.0, scaled))
         return 1.0 / (1.0 + math.exp(-scaled))
 
     def calibrate_confidence(self, raw_confidence: float) -> float:
-        return self._apply_temp(raw_confidence, self.temperature)
+        return self._apply_temp(raw_confidence, self.temperature, self.platt_bias)
 
-    def fit_temperature(self, *, candidates: Sequence[float] | None = None) -> float:
-        """Grid-search scalar temperature minimizing Brier/NLL on recorded observations."""
+    def predict_proba(
+        self,
+        prior_score: float,
+        *,
+        scale: float = 0.5,
+        bias: float = -1.5,
+        calibrated: bool = True,
+    ) -> float:
+        """Map an unbounded ``prior_score`` into a calibrated probability ``confidence_01 in (0, 1)``."""
+        import math
+
+        z = max(-30.0, min(30.0, float(scale) * float(prior_score) + float(bias)))
+        raw_p = 1.0 / (1.0 + math.exp(-z))
+        raw_p = max(1e-6, min(1.0 - 1e-6, raw_p))
+        return self.calibrate_confidence(raw_p) if calibrated else raw_p
+
+    def fit_temperature(
+        self,
+        *,
+        candidates: Sequence[float] | None = None,
+        fit_bias: bool = False,
+    ) -> float:
+        """Grid-search scalar temperature (and optional Platt bias) minimizing NLL on recorded observations."""
         if not self._records:
             return self.temperature
         grid = (
@@ -329,30 +403,48 @@ class MetacognitiveCalibrator:
             if candidates is not None
             else [round(0.25 + 0.1 * i, 2) for i in range(48)]
         )
+        bias_grid = [round(-2.5 + 0.25 * i, 2) for i in range(21)] if fit_bias else [self.platt_bias]
         best_t = self.temperature
+        best_b = self.platt_bias
         best_loss = float("inf")
         import math
 
         for t in grid:
-            nll = 0.0
-            for p, y in self._records:
-                q = max(1e-6, min(1.0 - 1e-6, self._apply_temp(p, t)))
-                nll += -(y * math.log(q) + (1 - y) * math.log(1.0 - q))
-            nll /= float(len(self._records))
-            if nll < best_loss:
-                best_loss = nll
-                best_t = float(t)
+            for b in bias_grid:
+                nll = 0.0
+                for p, y in self._records:
+                    q = max(1e-6, min(1.0 - 1e-6, self._apply_temp(p, t, b)))
+                    nll += -(y * math.log(q) + (1 - y) * math.log(1.0 - q))
+                nll /= float(len(self._records))
+                if nll < best_loss:
+                    best_loss = nll
+                    best_t = float(t)
+                    best_b = float(b)
         self.temperature = best_t
+        if fit_bias:
+            self.platt_bias = best_b
         return self.temperature
+
+    def aurc(self, *, calibrated: bool = True) -> float:
+        """Return live Area Under Risk-Coverage Curve (AURC)."""
+        if not self._records:
+            return 0.0
+        temp = self.temperature if calibrated else 1.0
+        bias = self.platt_bias if calibrated else 0.0
+        probs = [self._apply_temp(p, temp, bias) for p, _ in self._records]
+        labels = [y for _, y in self._records]
+        return round(_compute_aurc(probs, labels), 6)
 
     def report(self, *, calibrated: bool = True) -> CalibrationReport:
         n = len(self._records)
         if n == 0:
-            return CalibrationReport(0, 0.0, 0.0, 0.0, 0.0, self.temperature, ())
+            return CalibrationReport(0, 0.0, 0.0, 0.0, 0.0, self.temperature, (), 0.0)
         temp = self.temperature if calibrated else 1.0
-        probs = [self._apply_temp(p, temp) for p, _ in self._records]
+        bias = self.platt_bias if calibrated else 0.0
+        probs = [self._apply_temp(p, temp, bias) for p, _ in self._records]
         labels = [y for _, y in self._records]
         brier = sum((q - y) ** 2 for q, y in zip(probs, labels, strict=True)) / float(n)
+        aurc_val = _compute_aurc(probs, labels)
         bin_buckets: list[list[tuple[float, int]]] = [[] for _ in range(self.num_bins)]
         for q, y in zip(probs, labels, strict=True):
             idx = min(self.num_bins - 1, int(q * self.num_bins))
@@ -382,6 +474,7 @@ class MetacognitiveCalibrator:
             empirical_accuracy=round(sum(labels) / float(n), 6),
             temperature=round(temp, 4),
             bins=tuple(bin_rows),
+            aurc=round(aurc_val, 6),
         )
 
 

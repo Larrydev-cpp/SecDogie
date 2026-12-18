@@ -235,6 +235,11 @@ class SelfModel:
         }
         self._self_coord_16k: np.ndarray = np.zeros(16384, dtype=np.float32)
         self._self_anchor_30b: bytes = b""
+        self.broadcast_receipts: int = 0
+        self.last_broadcast_digest: str = ""
+        self.last_broadcast_delta: float = 0.0
+        self._integrated_signal: float = 0.0
+        self._cortical_integration_trace: list[float] = []
         if self.storage_path is not None and self.storage_path.is_file():
             self.load()
         else:
@@ -615,6 +620,43 @@ class SelfModel:
             if persist and self.storage_path is not None:
                 self.save()
         return merged
+
+    @property
+    def integrated_signal(self) -> float:
+        return float(self._integrated_signal)
+
+    @property
+    def cortical_integration_trace(self) -> tuple[float, ...]:
+        return tuple(self._cortical_integration_trace)
+
+    def observe_broadcast(self, event: Any) -> dict[str, Any]:
+        """GWT subscriber callback closing the Cross-Module PCI pathway (cortex -> WorkingMemory -> SelfModel)."""
+        digest = str(getattr(event, "cortical_digest", ""))
+        delta_norm = float(getattr(event, "cortical_delta_norm", 0.0))
+        g_gate = max(0.0, min(1.0, float(getattr(event, "g_gate", 0.0))))
+        conflict = max(0.0, float(getattr(event, "conflict", 0.0)))
+        cusum_u = max(0.0, float(getattr(event, "cusum_u", 0.0)))
+
+        # Propagate gated cortical perturbation energy into self-model integration trace
+        drive = (0.35 + 0.65 * g_gate) * delta_norm + 0.08 * min(4.0, conflict) + 0.05 * min(8.0, cusum_u)
+        self._integrated_signal = 0.62 * self._integrated_signal + 0.38 * drive
+        self.broadcast_receipts += 1
+        self.last_broadcast_digest = digest
+        self.last_broadcast_delta = delta_norm
+        self._cortical_integration_trace.append(round(self._integrated_signal, 6))
+        if len(self._cortical_integration_trace) > 256:
+            del self._cortical_integration_trace[:-256]
+
+        # Reflect sustained cortical surprise smoothly in boundary surprise channel
+        self._surprise_by_dim[DIM_BOUNDARY_CAPABILITY] = _clamp01(
+            0.75 * self._surprise_by_dim.get(DIM_BOUNDARY_CAPABILITY, 0.0) + 0.25 * min(1.0, drive)
+        )
+        return {
+            "receipts": self.broadcast_receipts,
+            "cortical_digest": digest,
+            "integrated_signal": round(self._integrated_signal, 6),
+            "delta_norm": round(delta_norm, 6),
+        }
 
     def snapshot(self) -> dict[str, Any]:
         return {

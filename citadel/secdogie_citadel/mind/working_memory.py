@@ -40,12 +40,14 @@ import struct
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
+from ..cortex.provenance import EpistemicOrigin
 from ..cortex.sememe_vsa import (
     _POPCNT_NP,
     DIM,
@@ -486,6 +488,41 @@ class RankedFocus:
     reactivated: bool = False
 
 
+@dataclass(frozen=True)
+class BroadcastCandidate:
+    """One competing multi-source workspace candidate entering PBWM (G_i, N_i) arbitration."""
+
+    candidate_id: str
+    content: str = ""
+    origin: EpistemicOrigin = EpistemicOrigin.LOCAL_VERIFIED
+    source: str = "sensory"
+    feature_vec: Any = None
+    salience: float = 0.5
+    risk: float = 0.0
+    slot_idx: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BroadcastEvent:
+    """Global Workspace broadcast packet fanned out to every registered subsystem subscriber."""
+
+    winner: str
+    origin: EpistemicOrigin
+    go_score: float
+    nogo_score: float
+    conflict: float
+    g_gate: float
+    cusum_u: float
+    hlc_ts: int
+    cortical_digest: str
+    winner_source: str = ""
+    winner_content: str = ""
+    subscribers_notified: tuple[str, ...] = ()
+    candidate_count: int = 0
+    cortical_delta_norm: float = 0.0
+
+
 class WorkingMemory:
     """4–7 slot ACT-R Focus Working Memory backed by 152-byte ``ConcreteTraceStore``.
 
@@ -494,6 +531,8 @@ class WorkingMemory:
       (Eviction Without Deletion) and reactivated transparently when mentioned again.
     - Spreading activation ``sum(W_j * S_ji)`` reuses ``Sememe-VSA`` similarity and
       optional ``CodeGraph`` neighbor weights.
+    - Global Workspace competition & broadcast fan-out via ``subscribe()`` and
+      ``compete_and_broadcast()`` driven by PBWM/OpAL ``(G_i, N_i)`` arbitration.
     """
 
     def __init__(
@@ -515,6 +554,11 @@ class WorkingMemory:
         self._hot: dict[str, FocusEntity] = {}
         self.eviction_count: int = 0
         self.reactivation_count: int = 0
+        self._subscribers: dict[str, Callable[[BroadcastEvent], None]] = {}
+        self._delivery_counts: dict[str, int] = {}
+        self._broadcast_history: list[BroadcastEvent] = []
+        self.broadcast_count: int = 0
+        self._default_bg_gate: Any = None
 
     @property
     def hot_entities(self) -> tuple[FocusEntity, ...]:
@@ -811,6 +855,174 @@ class WorkingMemory:
             )
         ranked.sort(key=lambda r: (-r.activation, -r.entity.last_used, r.entity.entity_id))
         return ranked
+
+    # -----------------------------------------------------------------------
+    # Global Workspace Theory (GWT): PBWM Competition & Subscriber Fan-Out
+    # -----------------------------------------------------------------------
+
+    @property
+    def subscriber_names(self) -> tuple[str, ...]:
+        return tuple(self._subscribers.keys())
+
+    @property
+    def delivery_stats(self) -> dict[str, int]:
+        return dict(self._delivery_counts)
+
+    @property
+    def last_broadcast(self) -> BroadcastEvent | None:
+        return self._broadcast_history[-1] if self._broadcast_history else None
+
+    @property
+    def broadcast_history(self) -> tuple[BroadcastEvent, ...]:
+        return tuple(self._broadcast_history)
+
+    def subscribe(self, name: str, callback: Callable[[BroadcastEvent], None]) -> None:
+        """Register a named subsystem callback to receive every ``BroadcastEvent``."""
+        key = str(name).strip()
+        if not key:
+            raise ValueError("subscriber name must be non-empty")
+        self._subscribers[key] = callback
+        self._delivery_counts.setdefault(key, 0)
+
+    def unsubscribe(self, name: str) -> bool:
+        key = str(name).strip()
+        return self._subscribers.pop(key, None) is not None
+
+    @staticmethod
+    def _coerce_candidate(item: BroadcastCandidate | Mapping[str, Any], idx: int) -> BroadcastCandidate:
+        if isinstance(item, BroadcastCandidate):
+            return item
+        raw_origin = item.get("origin", EpistemicOrigin.LOCAL_VERIFIED)
+        origin = raw_origin if isinstance(raw_origin, EpistemicOrigin) else EpistemicOrigin(int(raw_origin))
+        return BroadcastCandidate(
+            candidate_id=str(item.get("candidate_id") or item.get("id") or f"cand-{idx}"),
+            content=str(item.get("content") or item.get("text") or ""),
+            origin=origin,
+            source=str(item.get("source") or "sensory"),
+            feature_vec=item.get("feature_vec"),
+            salience=float(item.get("salience", 0.5)),
+            risk=float(item.get("risk", 0.0)),
+            slot_idx=int(item.get("slot_idx", idx)),
+            metadata=dict(item.get("metadata") or {}),
+        )
+
+    @staticmethod
+    def _candidate_feature_vec(cand: BroadcastCandidate, dim: int) -> Any:
+        if cand.feature_vec is not None:
+            return cand.feature_vec
+        pk = encode_packed(f"{cand.source} {cand.candidate_id} {cand.content}".strip() or cand.candidate_id)
+        if np is None:
+            return [0.0] * dim
+        arr = np.frombuffer(pk, dtype=np.uint8).astype(np.float32) - 127.5
+        if arr.size >= dim:
+            vec = arr[:dim]
+        else:
+            vec = np.pad(arr, (0, dim - arr.size))
+        n = float(np.linalg.norm(vec))
+        return (vec / n).astype(np.float32) if n > 1e-8 else np.zeros(dim, dtype=np.float32)
+
+    def compete_and_broadcast(
+        self,
+        candidates: Sequence[BroadcastCandidate | Mapping[str, Any]],
+        *,
+        bg_gate: Any = None,
+        cusum_u: float | None = None,
+        hlc_ts: int = 0,
+        cortical_digest: str = "",
+        cortical_delta_norm: float = 0.0,
+        now: float | None = None,
+    ) -> BroadcastEvent:
+        """Rank multi-source candidates via PBWM/OpAL ``(G_i, N_i)`` and broadcast winner to all subscribers."""
+        gate = bg_gate
+        if gate is None:
+            if self._default_bg_gate is None:
+                from ..cortex.basal_ganglia_gate import BasalGangliaGate
+
+                self._default_bg_gate = BasalGangliaGate(num_slots=max(4, self.capacity), dim=64)
+            gate = self._default_bg_gate
+
+        eff_u = float(gate.cusum_u if cusum_u is None else cusum_u)
+        sub_names = tuple(self._subscribers.keys())
+
+        coerced = [self._coerce_candidate(c, i) for i, c in enumerate(candidates)]
+        if not coerced:
+            ev = BroadcastEvent(
+                winner="idle",
+                origin=EpistemicOrigin.LOCAL_VERIFIED,
+                go_score=0.0,
+                nogo_score=0.0,
+                conflict=0.0,
+                g_gate=0.0,
+                cusum_u=round(eff_u, 6),
+                hlc_ts=int(hlc_ts),
+                cortical_digest=str(cortical_digest),
+                winner_source="idle",
+                winner_content="",
+                subscribers_notified=sub_names,
+                candidate_count=0,
+                cortical_delta_norm=round(float(cortical_delta_norm), 6),
+            )
+            self._fan_out(ev)
+            return ev
+
+        scored: list[tuple[tuple[float, float, float, float], BroadcastCandidate, Any]] = []
+        for idx, cand in enumerate(coerced):
+            fvec = self._candidate_feature_vec(cand, gate.dim)
+            slot_state = gate.evaluate_candidate(
+                fvec,
+                slot_idx=cand.slot_idx % gate.num_slots,
+                salience_boost=2.4 * max(0.0, float(cand.salience)),
+                risk_boost=2.8 * max(0.0, float(cand.risk)),
+                origin=cand.origin,
+            )
+            rank_key = (
+                float(slot_state.net_value),
+                float(slot_state.g_gate),
+                -float(cand.risk),
+                -float(idx),
+            )
+            scored.append((rank_key, cand, slot_state))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        _, win_cand, win_state = scored[0]
+
+        if win_cand.origin is not EpistemicOrigin.QUARANTINED and win_cand.candidate_id.strip():
+            self.focus(
+                win_cand.candidate_id,
+                kind=win_cand.source or "broadcast",
+                label=(win_cand.content or win_cand.candidate_id)[:120],
+                importance=max(0.0, float(win_cand.salience)),
+                context=f"origin:{win_cand.origin.name}",
+                now=now,
+            )
+
+        ev = BroadcastEvent(
+            winner=win_cand.candidate_id,
+            origin=win_cand.origin,
+            go_score=round(float(win_state.go_score), 6),
+            nogo_score=round(float(win_state.nogo_score), 6),
+            conflict=round(float(win_state.conflict), 6),
+            g_gate=round(float(win_state.g_gate), 6),
+            cusum_u=round(eff_u, 6),
+            hlc_ts=int(hlc_ts),
+            cortical_digest=str(cortical_digest),
+            winner_source=win_cand.source,
+            winner_content=win_cand.content,
+            subscribers_notified=sub_names,
+            candidate_count=len(coerced),
+            cortical_delta_norm=round(float(cortical_delta_norm), 6),
+        )
+        self._fan_out(ev)
+        return ev
+
+    def _fan_out(self, event: BroadcastEvent) -> None:
+        self.broadcast_count += 1
+        self._broadcast_history.append(event)
+        if len(self._broadcast_history) > 256:
+            del self._broadcast_history[:-256]
+        for sub_name, callback in list(self._subscribers.items()):
+            callback(event)
+            self._delivery_counts[sub_name] = self._delivery_counts.get(sub_name, 0) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -1236,6 +1448,8 @@ class GoalStack:
 
 
 __all__ = [
+    "BroadcastCandidate",
+    "BroadcastEvent",
     "CODE_TO_VERDICT",
     "ConcreteTrace",
     "ConcreteTraceStore",

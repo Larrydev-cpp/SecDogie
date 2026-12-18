@@ -2661,6 +2661,19 @@ class ResearchStation:
             num_plates=num_plates,
             plate_codec=plate_codec,
         )
+        from .gauss_gate_core import LowRankGaussianManifold, StreamingCUSUMDetector
+
+        self.poison_manifold = LowRankGaussianManifold.default_unit_ball(dim=64)
+        self.poison_cusum = StreamingCUSUMDetector(
+            k_slack=1.5,
+            h_steer=4.0,
+            h_abort=8.0,
+            max_rising_steer_steps=3,
+        )
+        self._last_claim_vec: np.ndarray | None = None
+        self.quarantine_count: int = 0
+        self._external_claims: list[dict[str, Any]] = []
+        self._quarantined_claims: list[dict[str, Any]] = []
 
     @property
     def identity(self) -> Any | None:
@@ -2685,6 +2698,88 @@ class ResearchStation:
             "blocked": verdict == EGRESS_DENY,
             "node_id": self.node_id,
         }
+
+    def ingest_external_claim(
+        self,
+        claim_text: str,
+        *,
+        feature_vec: np.ndarray | Sequence[float] | None = None,
+        source_domain: str = "external_web",
+        salience: float = 0.45,
+        single_step_sigma_limit: float = 4.0,
+        mupc_network: Any = None,
+        memory_layer: Any = None,
+    ) -> dict[str, Any]:
+        """Screen an external claim against single-step > 4σ outliers AND slow-burn sub-4σ CUSUM drift.
+
+        Strictly obeys R6 epistemic isolation: neither ``EXTERNAL_WEB`` nor ``QUARANTINED``
+        claims ever trigger ``mupc_ttt`` fast-weight updates or ``SDMEM001`` writes.
+        """
+        from .gauss_gate_core import GateAction, project_16k_to_d
+        from .provenance import EpistemicOrigin
+
+        with self._lock:
+            if feature_vec is not None:
+                vec = np.asarray(feature_vec, dtype=np.float64).ravel()[: self.poison_manifold.dim]
+                if vec.size < self.poison_manifold.dim:
+                    vec = np.pad(vec, (0, self.poison_manifold.dim - vec.size))
+            else:
+                q_16k = self.engine.quantizer.project_text_16k(str(claim_text or ""))
+                vec = project_16k_to_d(q_16k, dim=self.poison_manifold.dim).astype(np.float64)
+
+            scores = self.poison_manifold.score(vec, self._last_claim_vec)
+            dec = self.poison_cusum.update(scores)
+            single_step_tripped = bool(
+                scores.is_nonfinite
+                or scores.z_mahal > float(single_step_sigma_limit)
+                or scores.z_dir > float(single_step_sigma_limit)
+            )
+            quarantined = bool(dec.action is GateAction.ABORT or single_step_tripped)
+
+            if not scores.is_nonfinite and not quarantined:
+                self._last_claim_vec = vec.copy()
+
+            if quarantined:
+                self.quarantine_count += 1
+                origin = EpistemicOrigin.QUARANTINED
+            else:
+                origin = EpistemicOrigin.EXTERNAL_WEB
+
+            # R6 hard invariant: EXTERNAL_WEB & QUARANTINED never mutate mupc_network or memory_layer
+            _ = (mupc_network, memory_layer)
+
+            record = {
+                "claim_id": _blake_hex(f"{source_domain}:{claim_text}:{self.poison_cusum.step_count}", person=b"sd-ext"),
+                "text": str(claim_text or "")[:256],
+                "source_domain": str(source_domain),
+                "origin": origin,
+                "quarantined": quarantined,
+                "action": dec.action,
+                "cusum_stat": float(dec.stat),
+                "residual": float(dec.residual),
+                "z_mahal": float(scores.z_mahal),
+                "z_dir": float(scores.z_dir),
+                "z_vel": float(scores.z_vel),
+                "single_step_tripped": single_step_tripped,
+                "reason": "single_step_sigma_exceeded" if (single_step_tripped and dec.action is not GateAction.ABORT) else dec.reason,
+                "salience": max(0.0, min(1.0, float(salience))),
+                "feature_vec": vec.astype(np.float32) if np.all(np.isfinite(vec)) else np.zeros(self.poison_manifold.dim, dtype=np.float32),
+                "quarantine_count": int(self.quarantine_count),
+            }
+            if quarantined:
+                self._quarantined_claims.append(record)
+                if len(self._quarantined_claims) > 64:
+                    del self._quarantined_claims[:-64]
+            else:
+                self._external_claims.append(record)
+                if len(self._external_claims) > 32:
+                    del self._external_claims[:-32]
+            return record
+
+    def recent_external_claims(self, limit: int = 4) -> list[dict[str, Any]]:
+        """Return recent non-quarantined external claims (strictly tagged ``EXTERNAL_WEB``)."""
+        with self._lock:
+            return list(self._external_claims[-max(1, int(limit)) :])
 
     # ------------------------------------------------------------------
     # Baseline Seeding & Read-Only Context Retrieval (Plates + PPR)

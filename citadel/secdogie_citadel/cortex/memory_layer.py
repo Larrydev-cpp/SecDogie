@@ -268,8 +268,15 @@ class ProductKeyMemoryLayer:
         *,
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
+        origin: int = 0,
     ) -> MemorySlotRecord:
         """Write one key-value fact in a SINGLE pass (5-in-1 ternary packed, zero backprop)."""
+        from .provenance import EpistemicOrigin, require_local_verified_origin
+
+        require_local_verified_origin(
+            EpistemicOrigin(int(origin)),
+            context="ProductKeyMemoryLayer.write_once",
+        )
         k_arr = np.asarray(key_vec, dtype=np.float32).ravel()
         v_arr = np.asarray(value_vec, dtype=np.float32).ravel()
         if k_arr.size != self.key_dim:
@@ -312,6 +319,7 @@ class ProductKeyMemoryLayer:
         *,
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
+        origin: int = 0,
     ) -> MemorySlotRecord:
         """Convenience single-pass text-to-5-in-1-ternary KV write."""
         return self.write_once(
@@ -320,6 +328,7 @@ class ProductKeyMemoryLayer:
             self.encode_value(value_text),
             salience=salience,
             metadata=metadata,
+            origin=origin,
         )
 
     def get_concept(self, concept_id: str) -> MemorySlotRecord | None:
@@ -671,8 +680,15 @@ class StreamingShardWriter:
         salience: float = 1.0,
         flags: int = 0,
         metadata: dict[str, Any] | None = None,
+        origin: int = 0,
     ) -> int:
         """Quantize ``(key_vec, value_vec)`` to 5-in-1 ternary and stream to disk in one pass."""
+        from .provenance import EpistemicOrigin, require_local_verified_origin
+
+        require_local_verified_origin(
+            EpistemicOrigin(int(origin)),
+            context="StreamingShardWriter.write_record",
+        )
         sid, q_u = self._route_primary_slot(key_vec)
         v = np.asarray(value_vec, dtype=np.float32).ravel()
         if v.size != self.value_dim:
@@ -699,11 +715,12 @@ class StreamingShardWriter:
         *,
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
+        origin: int = 0,
     ) -> int:
         """One-pass deterministic text hashing -> 5-in-1 ternary pack -> disk stream."""
         k_vec = _hash_vec(key_text, self.key_dim, salt=b"sd-pkkey")
         v_vec = _hash_vec(value_text, self.value_dim, salt=b"sd-pkval")
-        return self.write_record(concept_id, k_vec, v_vec, salience=salience, metadata=metadata)
+        return self.write_record(concept_id, k_vec, v_vec, salience=salience, metadata=metadata, origin=origin)
 
     def _cleanup_parts(self) -> None:
         for fh_name in ("_rows_fh", "_meta_fh"):

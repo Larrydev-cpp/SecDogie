@@ -53,6 +53,33 @@ class ProofKind(IntEnum):
     FORMAL_PROOF = 4
 
 
+class EpistemicOrigin(IntEnum):
+    """Strict provenance tag separating verified local reality from simulation, web, and quarantine."""
+
+    LOCAL_VERIFIED = 0x00
+    INTERNAL_SIM = 0x01
+    EXTERNAL_WEB = 0x02
+    QUARANTINED = 0x03
+
+
+class EpistemicViolationError(PermissionError):
+    """Raised fail-closed whenever an unverified/non-LOCAL_VERIFIED origin attempts weight or memory mutation."""
+
+
+def require_local_verified_origin(origin: EpistemicOrigin | int, *, context: str = "") -> None:
+    """Enforce R6 epistemic isolation: only ``EpistemicOrigin.LOCAL_VERIFIED`` may mutate weights or durable memory."""
+    try:
+        resolved = EpistemicOrigin(int(origin))
+    except (ValueError, TypeError) as exc:
+        prefix = f"{context}: " if context else ""
+        raise EpistemicViolationError(f"{prefix}invalid epistemic origin {origin!r}") from exc
+    if resolved is not EpistemicOrigin.LOCAL_VERIFIED:
+        prefix = f"{context}: " if context else ""
+        raise EpistemicViolationError(
+            f"{prefix}epistemic origin {resolved.name} forbidden; LOCAL_VERIFIED required"
+        )
+
+
 def hkdf_sha256(
     ikm: bytes,
     *,
@@ -347,7 +374,14 @@ class EpistemicWriteBarrier:
         claim_hash: str,
         attestation: VerifierAttestation | None,
         source_taint: int = TAINT_NONE,
+        origin: EpistemicOrigin | None = None,
     ) -> WriteBarrierDecision:
+        if origin is not None and EpistemicOrigin(int(origin)) is not EpistemicOrigin.LOCAL_VERIFIED:
+            return WriteBarrierDecision(
+                False,
+                f"epistemic_origin_blocked:{EpistemicOrigin(int(origin)).name}",
+                taint_flags=int(source_taint),
+            )
         if attestation is None:
             return WriteBarrierDecision(False, "missing_attestation", taint_flags=int(source_taint))
         eff_taint = int(source_taint) | int(attestation.taint_flags)
@@ -377,6 +411,8 @@ __all__ = [
     "TAINT_NONE",
     "TAINT_SHADOW_ROLLOUT",
     "TAINT_UNTRUSTED_WEB",
+    "EpistemicOrigin",
+    "EpistemicViolationError",
     "EpistemicWriteBarrier",
     "ProofKind",
     "VerifierAttestation",
@@ -387,4 +423,5 @@ __all__ = [
     "has_private_taint",
     "hkdf_sha256",
     "load_or_create_persistent_identity",
+    "require_local_verified_origin",
 ]

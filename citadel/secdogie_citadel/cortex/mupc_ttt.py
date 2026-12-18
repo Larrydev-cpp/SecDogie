@@ -197,8 +197,15 @@ class MuPCNetwork:
         max_fast_norm: float = 2.5,
         neg_x: np.ndarray | None = None,
         ff_weight: float = 0.15,
+        origin: int = 0,
     ) -> float:
         """One backprop-free muPC local equilibrium + local Hebbian fast-weight update step."""
+        from .provenance import EpistemicOrigin, require_local_verified_origin
+
+        require_local_verified_origin(
+            EpistemicOrigin(int(origin)),
+            context="MuPCNetwork.infer_and_update_local",
+        )
         acts = self.forward(x, use_fast=True)
         # Clamp input layer 0 to x and top layer L to target observation
         acts[-1] = np.asarray(target, dtype=np.float32).ravel().copy()
@@ -263,8 +270,15 @@ class AgenticTTTEngine:
         verifier: Callable[[MuPCNetwork], bool] | None = None,
         regression_gate: Callable[[MuPCNetwork], bool] | None = None,
         force: bool = False,
+        origin: int = 0,
     ) -> TTTAdaptationReport:
         """Adapt 1.58-bit fast weights on an unseen task episode, committing ONLY if verified."""
+        from .provenance import EpistemicOrigin, require_local_verified_origin
+
+        require_local_verified_origin(
+            EpistemicOrigin(int(origin)),
+            context="AgenticTTTEngine.adapt_episode",
+        )
         t0 = time.perf_counter()
         if not support_pairs:
             return TTTAdaptationReport(False, 0.0, 0.0, 0.0, 0, False, False, "empty_support", 0.0)
