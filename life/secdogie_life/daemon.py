@@ -1579,6 +1579,71 @@ class LifeDaemon:
             verified=verified,
         )
 
+    def compile_oneshot_macro(
+        self,
+        candidate: object,
+        cascade_result: object,
+        *,
+        task_signature: str = "",
+        preconditions: tuple[str, ...] = (),
+        postconditions: tuple[str, ...] = (),
+        slot_idx: int = 0,
+        reward: float = 1.0,
+        sample_input: object = None,
+        sample_output: object = None,
+    ):
+        """Immediately compile a Level-2 verified candidate online (no waiting for ``SYNTHETIC_SLEEP``).
+
+        Enforces strict ``LOCAL_VERIFIED`` HKDF attestation verification via ``self.write_barrier``
+        and reinforces ``self.bg_gate`` Go/NoGo routing via ``LOCAL_VERIFIED`` TD-RPE ``delta_t``.
+        """
+        from secdogie_citadel.mind.abstraction_library import compile_oneshot_verified_macro
+
+        with self._lock:
+            return compile_oneshot_verified_macro(
+                candidate,
+                cascade_result,
+                library=self.abstractions,
+                basal_ganglia_gate=self.bg_gate,
+                identity_or_seed=self.identity,
+                write_barrier=self.write_barrier,
+                slot_idx=slot_idx,
+                reward=reward,
+                task_signature=task_signature,
+                preconditions=preconditions,
+                postconditions=postconditions,
+                sample_input=sample_input,
+                sample_output=sample_output,
+            )
+
+    def invoke_compiled_macro(self, key: str, *args: object, timeout_ms: float = 5.0):
+        """Invoke a 1-shot compiled macro in O(1) ``< 1 ms`` with hard pre/post assertions."""
+        with self._lock:
+            return self.abstractions.invoke_compiled_macro(key, *args, timeout_ms=timeout_ms)
+
+    def run_azr_evolution(
+        self,
+        *,
+        generations: int = 10,
+        islands: int = 4,
+        budget_sec: float = 15.0,
+        seed: int = 42,
+    ):
+        """Run AZR boundary self-play + MAP-Elites + 1-shot online macro compilation on this daemon."""
+        from secdogie_citadel.cortex.azr_selfplay import AZRSelfPlayEngine
+
+        with self._lock:
+            engine = AZRSelfPlayEngine(
+                num_islands=islands,
+                seed=seed,
+                abstractions=self.abstractions,
+                bg_gate=self.bg_gate,
+                memory_pool=self.memory_pool,
+                identity_or_seed=self.identity,
+                write_barrier=self.write_barrier,
+            )
+            return engine.run_evolution(generations=generations, budget_sec=budget_sec)
+
     def enqueue_goal(
         self,
         goal_id: str,

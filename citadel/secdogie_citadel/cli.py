@@ -346,6 +346,35 @@ def _consolidate(args) -> int:
     return 0 if report.adopted else 1
 
 
+def _evolve(args) -> int:
+    import json as _json
+
+    from .cortex.azr_selfplay import AZRSelfPlayEngine
+
+    engine = AZRSelfPlayEngine(
+        num_islands=max(1, int(args.islands)),
+        seed=int(args.seed),
+    )
+    report = engine.run_evolution(
+        generations=max(1, int(args.generations)),
+        budget_sec=max(0.5, float(args.budget_sec)),
+    )
+    payload = report.to_dict()
+    if getattr(args, "json", False):
+        print(_json.dumps(payload, sort_keys=True, ensure_ascii=False))
+    else:
+        print(
+            f"evolve: gens={payload['generations_completed']} islands={payload['islands']} "
+            f"proposals={payload['proposals_generated']} frontier_rate={payload['frontier_rate']:.4f} "
+            f"l0_reject={payload['cascade_l0_reject_rate']:.4f} l2_pass={payload['cascade_l2_pass_count']} "
+            f"macros_1shot={payload['macros_compiled_1shot']} "
+            f"pass@1={payload['pass_at_1_start']:.3f}->{payload['pass_at_1_end']:.3f} "
+            f"diversity={payload['pass_at_k_diversity']:.4f} "
+            f"median_macro_ms={payload['median_macro_hit_ms']:.4f} wrong_go={payload['wrong_go']}"
+        )
+    return 0 if int(payload["wrong_go"]) == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="secdogie", description="SecDogie Headless CLI: Citadel journal & 4-track ingestion.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -433,6 +462,17 @@ def main(argv: list[str] | None = None) -> int:
     con.add_argument("--simulate-regression", action="store_true", help="simulate regression to verify atomic rollback")
     con.add_argument("--out", default=None, help="optional JSON report output path")
     con.set_defaults(fn=_consolidate)
+
+    ev = sub.add_parser(
+        "evolve",
+        help="run AZR boundary self-play with 3-stage Cascade evaluator, MAP-Elites islands & 1-shot macro compilation",
+    )
+    ev.add_argument("--generations", type=int, default=10, help="number of self-play generations")
+    ev.add_argument("--islands", type=int, default=4, help="number of MAP-Elites islands")
+    ev.add_argument("--budget-sec", type=float, default=15.0, help="hard wall-clock budget in seconds")
+    ev.add_argument("--seed", type=int, default=42, help="deterministic PRNG seed")
+    ev.add_argument("--json", action="store_true", help="emit deterministic JSON summary")
+    ev.set_defaults(fn=_evolve)
 
     args = p.parse_args(argv)
     if getattr(args, "revocations", None) and not getattr(args, "masters", None):

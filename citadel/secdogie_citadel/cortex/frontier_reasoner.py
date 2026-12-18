@@ -2694,6 +2694,57 @@ class UnifiedFrontierReasoner:
             arc_decision=arc_dec.to_dict(),
         )
 
+    def recall_compiled_macro(self, task_signature: str, *args: Any) -> Any:
+        """Execute a 1-shot compiled macro in O(1) ``< 1 ms`` with hard pre/post assertions."""
+        return self.abstractions.invoke_compiled_macro(task_signature, *args)
+
+    def compile_oneshot_macro(
+        self,
+        candidate: Any,
+        cascade_result: Any,
+        *,
+        basal_ganglia_gate: Any | None = None,
+        identity_or_seed: Any | None = None,
+        write_barrier: Any | None = None,
+        task_signature: str = "",
+        preconditions: tuple[str, ...] = (),
+        postconditions: tuple[str, ...] = (),
+    ) -> Any:
+        """Compile a Level-2 verified candidate online into ``CompiledSkillMacro`` without waiting for sleep."""
+        return self.abstractions.compile_oneshot_verified_macro(
+            candidate,
+            cascade_result,
+            basal_ganglia_gate=basal_ganglia_gate,
+            identity_or_seed=identity_or_seed,
+            write_barrier=write_barrier,
+            task_signature=task_signature,
+            preconditions=preconditions,
+            postconditions=postconditions,
+        )
+
+    def run_azr_selfplay(
+        self,
+        *,
+        generations: int = 10,
+        num_islands: int = 4,
+        budget_sec: float = 15.0,
+        seed: int = 42,
+        bg_gate: Any | None = None,
+        identity_or_seed: Any | None = None,
+    ) -> Any:
+        """Run AZR boundary self-play backed by this reasoner's ``AbstractionLibrary`` and memory pool."""
+        from .azr_selfplay import AZRSelfPlayEngine
+
+        engine = AZRSelfPlayEngine(
+            num_islands=num_islands,
+            seed=seed,
+            abstractions=self.abstractions,
+            bg_gate=bg_gate,
+            memory_pool=self.memory_pool,
+            identity_or_seed=identity_or_seed,
+        )
+        return engine.run_evolution(generations=generations, budget_sec=budget_sec)
+
 
 __all__ = [
     "DEFAULT_LATENT_DIM",

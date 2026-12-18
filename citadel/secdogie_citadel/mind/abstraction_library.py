@@ -288,6 +288,9 @@ class AbstractionLibrary:
         self.node_id = str(node_id)
         self._primitives: dict[str, PrimitiveSpec] = {}
         self._traces: dict[str, VerifiedTrace] = {}
+        self._compiled_macros: dict[str, CompiledSkillMacro] = {}
+        self._macro_by_signature: dict[str, str] = {}
+        self._macro_callables: dict[str, Any] = {}
         self._logical_clock: int = 0
         self._sleep_rounds: int = 0
 
@@ -301,6 +304,10 @@ class AbstractionLibrary:
     @property
     def traces(self) -> tuple[VerifiedTrace, ...]:
         return tuple(self._traces[k] for k in sorted(self._traces.keys()))
+
+    @property
+    def compiled_macros(self) -> tuple[CompiledSkillMacro, ...]:
+        return tuple(self._compiled_macros[k] for k in sorted(self._compiled_macros.keys()))
 
     @property
     def sleep_rounds(self) -> int:
@@ -709,11 +716,150 @@ class AbstractionLibrary:
                 )
         return added
 
+    def register_compiled_macro(
+        self,
+        macro: CompiledSkillMacro,
+        *,
+        compiled_fn: Any | None = None,
+    ) -> bool:
+        """Register a verified ``CompiledSkillMacro`` for O(1) ``< 1 ms`` online recall."""
+        is_new = macro.macro_id not in self._compiled_macros
+        self._compiled_macros[macro.macro_id] = macro
+        if macro.task_signature:
+            self._macro_by_signature[macro.task_signature] = macro.macro_id
+        if macro.err_signature:
+            self._macro_by_signature.setdefault(macro.err_signature, macro.macro_id)
+        if compiled_fn is not None:
+            self._macro_callables[macro.macro_id] = compiled_fn
+        elif macro.code and macro.macro_id not in self._macro_callables:
+            from secdogie_citadel.cortex.cascade_evaluator import compile_safe_ast_function
+
+            self._macro_callables[macro.macro_id] = compile_safe_ast_function(
+                macro.code,
+                entrypoint=macro.entrypoint or "solve",
+            )
+        return is_new
+
+    def lookup_compiled_macro(self, key: str) -> CompiledSkillMacro | None:
+        """O(1) hash lookup of a compiled macro by ``macro_id``, ``task_signature``, or ``err_signature``."""
+        if not key:
+            return None
+        direct = self._compiled_macros.get(key)
+        if direct is not None:
+            return direct
+        mid = self._macro_by_signature.get(key)
+        return self._compiled_macros.get(mid) if mid is not None else None
+
+    def invoke_compiled_macro(
+        self,
+        key: str,
+        *args: Any,
+        timeout_ms: float = 5.0,
+    ) -> MacroExecutionResult:
+        """Execute a compiled macro in O(1) ``< 1 ms`` with hard pre- and post-condition assertions."""
+        t0 = time.perf_counter()
+        macro = self.lookup_compiled_macro(key)
+        if macro is None:
+            return MacroExecutionResult(
+                hit=False,
+                macro_id="",
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                error="macro_not_found",
+            )
+        fn = self._macro_callables.get(macro.macro_id)
+        if fn is None:
+            if not macro.code:
+                return MacroExecutionResult(
+                    hit=False,
+                    macro_id=macro.macro_id,
+                    elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                    error="macro_not_executable",
+                )
+            from secdogie_citadel.cortex.cascade_evaluator import compile_safe_ast_function
+
+            fn = compile_safe_ast_function(macro.code, entrypoint=macro.entrypoint or "solve")
+            self._macro_callables[macro.macro_id] = fn
+
+        pre_ok, pre_err = check_macro_assertions(macro.preconditions, args=args, result=None, is_post=False)
+        if not pre_ok:
+            return MacroExecutionResult(
+                hit=False,
+                macro_id=macro.macro_id,
+                pre_ok=False,
+                post_ok=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                error=f"precondition_failed:{pre_err}",
+            )
+
+        try:
+            out = fn.call(*args, timeout_ms=timeout_ms)
+        except Exception as exc:  # noqa: BLE001
+            return MacroExecutionResult(
+                hit=False,
+                macro_id=macro.macro_id,
+                pre_ok=True,
+                post_ok=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                error=f"execution_error:{type(exc).__name__}:{exc}",
+            )
+
+        post_ok, post_err = check_macro_assertions(macro.postconditions, args=args, result=out, is_post=True)
+        if not post_ok:
+            return MacroExecutionResult(
+                hit=False,
+                macro_id=macro.macro_id,
+                output=out,
+                pre_ok=True,
+                post_ok=False,
+                elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+                error=f"postcondition_failed:{post_err}",
+            )
+
+        return MacroExecutionResult(
+            hit=True,
+            macro_id=macro.macro_id,
+            output=out,
+            pre_ok=True,
+            post_ok=True,
+            elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 4),
+        )
+
+    def compile_oneshot_verified_macro(
+        self,
+        candidate: Any,
+        cascade_result: Any,
+        *,
+        basal_ganglia_gate: Any | None = None,
+        identity_or_seed: Any | None = None,
+        write_barrier: Any | None = None,
+        feature_vec: np.ndarray | None = None,
+        slot_idx: int = 0,
+        reward: float = 1.0,
+        task_signature: str = "",
+        preconditions: tuple[str, ...] | list[str] = (),
+        postconditions: tuple[str, ...] | list[str] = (),
+    ) -> CompiledSkillMacro:
+        """Immediately compile a Level-2 verified candidate online without waiting for ``SYNTHETIC_SLEEP``."""
+        return compile_oneshot_verified_macro(
+            candidate,
+            cascade_result,
+            library=self,
+            basal_ganglia_gate=basal_ganglia_gate,
+            identity_or_seed=identity_or_seed,
+            write_barrier=write_barrier,
+            feature_vec=feature_vec,
+            slot_idx=slot_idx,
+            reward=reward,
+            task_signature=task_signature,
+            preconditions=tuple(preconditions),
+            postconditions=tuple(postconditions),
+        )
+
     def save(self, path: str | Path) -> str:
         """Persist library + verified traces to JSON with SHA-256 integrity envelope."""
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "format_version": self.FORMAT_VERSION,
             "node_id": self.node_id,
             "logical_clock": self._logical_clock,
@@ -722,6 +868,10 @@ class AbstractionLibrary:
             "primitives": [self._primitives[k].to_dict() for k in sorted(self._primitives.keys())],
             "traces": [self._traces[k].to_dict() for k in sorted(self._traces.keys())],
         }
+        if self._compiled_macros:
+            payload["compiled_macros"] = [
+                self._compiled_macros[k].to_dict() for k in sorted(self._compiled_macros.keys())
+            ]
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
         digest = hashlib.sha256(canonical).hexdigest()
         envelope = {"sha256": digest, "payload": payload}
@@ -750,6 +900,9 @@ class AbstractionLibrary:
             tr = VerifiedTrace.from_dict(item)
             if tr.verified:
                 lib._traces[tr.trace_id] = tr
+        for item in payload.get("compiled_macros", []):
+            macro = CompiledSkillMacro.from_dict(item)
+            lib.register_compiled_macro(macro)
         expected_root = str(payload.get("merkle_root", ""))
         if expected_root and lib.merkle_root_hex() != expected_root:
             raise ValueError("AbstractionLibrary merkle_root mismatch after load")
@@ -757,8 +910,21 @@ class AbstractionLibrary:
 
 
 @dataclass(frozen=True)
+class MacroExecutionResult:
+    """Result of executing a compiled macro via O(1) online recall."""
+
+    hit: bool
+    macro_id: str
+    output: Any = None
+    pre_ok: bool = True
+    post_ok: bool = True
+    elapsed_ms: float = 0.0
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class CompiledSkillMacro:
-    """Reusable deterministic skill macro compiled from verified traces or git-fix transitions."""
+    """Reusable deterministic skill macro compiled from verified traces, git-fix transitions, or 1-shot L2 passes."""
 
     macro_id: str
     err_signature: str
@@ -766,6 +932,16 @@ class CompiledSkillMacro:
     ast_pattern: str
     support: int
     content_hash: str
+    code: str = ""
+    entrypoint: str = "solve"
+    task_signature: str = ""
+    preconditions: tuple[str, ...] = ()
+    postconditions: tuple[str, ...] = ()
+    origin: str = "LOCAL_VERIFIED"
+    attestation_mac_hex: str = ""
+    claim_hash: str = ""
+    compiled_online: bool = False
+    compiled_at_sleep_round: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -775,7 +951,321 @@ class CompiledSkillMacro:
             "ast_pattern": self.ast_pattern,
             "support": self.support,
             "content_hash": self.content_hash,
+            "code": self.code,
+            "entrypoint": self.entrypoint,
+            "task_signature": self.task_signature,
+            "preconditions": list(self.preconditions),
+            "postconditions": list(self.postconditions),
+            "origin": self.origin,
+            "attestation_mac_hex": self.attestation_mac_hex,
+            "claim_hash": self.claim_hash,
+            "compiled_online": self.compiled_online,
+            "compiled_at_sleep_round": self.compiled_at_sleep_round,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CompiledSkillMacro:
+        return cls(
+            macro_id=str(data["macro_id"]),
+            err_signature=str(data.get("err_signature", "")),
+            ops=tuple(str(o) for o in data.get("ops", ())),
+            ast_pattern=str(data.get("ast_pattern", "")),
+            support=int(data.get("support", 1)),
+            content_hash=str(data.get("content_hash", "")),
+            code=str(data.get("code", "")),
+            entrypoint=str(data.get("entrypoint", "solve")),
+            task_signature=str(data.get("task_signature", "")),
+            preconditions=tuple(str(p) for p in data.get("preconditions", ())),
+            postconditions=tuple(str(p) for p in data.get("postconditions", ())),
+            origin=str(data.get("origin", "LOCAL_VERIFIED")),
+            attestation_mac_hex=str(data.get("attestation_mac_hex", "")),
+            claim_hash=str(data.get("claim_hash", "")),
+            compiled_online=bool(data.get("compiled_online", False)),
+            compiled_at_sleep_round=int(data.get("compiled_at_sleep_round", 0)),
+        )
+
+
+def _check_single_macro_assertion(
+    spec: str,
+    *,
+    args: tuple[Any, ...],
+    result: Any,
+    is_post: bool,
+) -> tuple[bool, str]:
+    """Evaluate one structured hard pre/post assertion in microseconds without regex or eval."""
+    val = result if is_post else (args[0] if args else None)
+    if spec == "arg_present":
+        return (len(args) >= 1, "missing_arg")
+    if spec == "arg_type:int":
+        return (isinstance(val, int) and not isinstance(val, bool), "expected_int_arg")
+    if spec == "arg_type:float":
+        return (isinstance(val, (int, float)) and not isinstance(val, bool), "expected_num_arg")
+    if spec == "arg_type:list":
+        return (isinstance(val, list), "expected_list_arg")
+    if spec == "arg_type:tuple":
+        return (isinstance(val, tuple), "expected_tuple_arg")
+    if spec == "arg_type:seq":
+        return (isinstance(val, (list, tuple)), "expected_seq_arg")
+    if spec == "arg_type:str":
+        return (isinstance(val, str), "expected_str_arg")
+    if spec == "arg_non_empty":
+        return (isinstance(val, (list, tuple, str, dict, set)) and len(val) > 0, "expected_non_empty_arg")
+    if spec == "arg_non_negative":
+        return (isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0, "expected_non_negative_arg")
+    if spec == "arg_int_list":
+        ok = isinstance(val, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in val)
+        return (ok, "expected_int_list_arg")
+    if spec == "ret_not_none":
+        return (val is not None, "unexpected_none_result")
+    if spec == "ret_type:int":
+        return (isinstance(val, int) and not isinstance(val, bool), "expected_int_result")
+    if spec == "ret_type:float":
+        return (isinstance(val, (int, float)) and not isinstance(val, bool), "expected_num_result")
+    if spec == "ret_type:bool":
+        return (isinstance(val, bool), "expected_bool_result")
+    if spec == "ret_type:list":
+        return (isinstance(val, list), "expected_list_result")
+    if spec == "ret_type:tuple":
+        return (isinstance(val, tuple), "expected_tuple_result")
+    if spec == "ret_type:seq":
+        return (isinstance(val, (list, tuple)), "expected_seq_result")
+    if spec == "ret_finite":
+        import math
+
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return (math.isfinite(float(val)), "non_finite_result")
+        return (True, "ok")
+    if spec.startswith("expr:"):
+        from secdogie_citadel.cortex.verifier_loop import eval_safe_expr
+
+        env: dict[str, Any] = {"args": args}
+        if args:
+            env["x"] = args[0]
+        if is_post:
+            env["out"] = result
+            env["y"] = result
+        try:
+            return (bool(eval_safe_expr(spec[5:], env)), f"expr_false:{spec[5:]}")
+        except Exception as exc:  # noqa: BLE001
+            return (False, f"expr_error:{type(exc).__name__}")
+    return (False, f"unknown_assertion:{spec}")
+
+
+def check_macro_assertions(
+    assertions: tuple[str, ...] | list[str],
+    *,
+    args: tuple[Any, ...],
+    result: Any,
+    is_post: bool,
+) -> tuple[bool, str]:
+    """Validate every hard pre- or post-condition attached to a ``CompiledSkillMacro``."""
+    for spec in assertions:
+        ok, err = _check_single_macro_assertion(str(spec), args=args, result=result, is_post=is_post)
+        if not ok:
+            return False, err
+    return True, "ok"
+
+
+def _infer_default_assertions(sample_input: Any = None, sample_output: Any = None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    pre: list[str] = ["arg_present"]
+    if isinstance(sample_input, int) and not isinstance(sample_input, bool):
+        pre.append("arg_type:int")
+    elif isinstance(sample_input, list):
+        pre.append("arg_type:list")
+        if sample_input and all(isinstance(v, int) and not isinstance(v, bool) for v in sample_input):
+            pre.append("arg_int_list")
+    elif isinstance(sample_input, tuple):
+        pre.append("arg_type:tuple")
+    elif isinstance(sample_input, str):
+        pre.append("arg_type:str")
+
+    post: list[str] = ["ret_not_none"]
+    if isinstance(sample_output, bool):
+        post.append("ret_type:bool")
+    elif isinstance(sample_output, int):
+        post.extend(("ret_type:int", "ret_finite"))
+    elif isinstance(sample_output, float):
+        post.extend(("ret_type:float", "ret_finite"))
+    elif isinstance(sample_output, list):
+        post.append("ret_type:list")
+    elif isinstance(sample_output, tuple):
+        post.append("ret_type:tuple")
+    return tuple(pre), tuple(post)
+
+
+def compile_oneshot_verified_macro(
+    candidate: Any,
+    cascade_result: Any,
+    *,
+    library: AbstractionLibrary | None = None,
+    basal_ganglia_gate: Any | None = None,
+    identity_or_seed: Any | None = None,
+    write_barrier: Any | None = None,
+    feature_vec: np.ndarray | None = None,
+    slot_idx: int = 0,
+    reward: float = 1.0,
+    task_signature: str = "",
+    preconditions: tuple[str, ...] = (),
+    postconditions: tuple[str, ...] = (),
+    sample_input: Any = None,
+    sample_output: Any = None,
+) -> CompiledSkillMacro:
+    """1-Shot Online Macro Compilation strictly gated on Level-2 ``LOCAL_VERIFIED`` attestation.
+
+    Compiles a verified operator immediately into an O(1) ``< 1 ms`` ``CompiledSkillMacro`` with
+    hard pre/post assertions (no waiting for ``SYNTHETIC_SLEEP``), registers it into ``library``,
+    and optionally reinforces ``BasalGangliaGate`` via ``LOCAL_VERIFIED`` TD-RPE ``delta_t``.
+    """
+    from secdogie_citadel.cortex.cascade_evaluator import compile_safe_ast_function
+    from secdogie_citadel.cortex.provenance import (
+        EpistemicOrigin,
+        EpistemicViolationError,
+        ProofKind,
+        VerifierAttestation,
+        require_local_verified_origin,
+    )
+
+    if cascade_result is None:
+        raise EpistemicViolationError("compile_oneshot_verified_macro: missing cascade_result")
+    if int(getattr(cascade_result, "level_reached", 0)) != 2 or not bool(getattr(cascade_result, "passed_all", False)):
+        raise EpistemicViolationError(
+            "compile_oneshot_verified_macro: requires level_reached == 2 and passed_all == True"
+        )
+    if int(getattr(cascade_result, "wrong_go", 0)) != 0:
+        raise EpistemicViolationError(
+            f"compile_oneshot_verified_macro: safety regression wrong_go={cascade_result.wrong_go}"
+        )
+
+    origin = getattr(cascade_result, "origin", EpistemicOrigin.INTERNAL_SIM)
+    require_local_verified_origin(origin, context="compile_oneshot_verified_macro")
+
+    attestation = getattr(cascade_result, "attestation", None)
+    if not isinstance(attestation, VerifierAttestation):
+        raise EpistemicViolationError("compile_oneshot_verified_macro: missing VerifierAttestation")
+    if attestation.proof_kind < ProofKind.LOCAL_DETERMINISTIC:
+        raise EpistemicViolationError(
+            f"compile_oneshot_verified_macro: insufficient proof_kind {attestation.proof_kind.name}"
+        )
+
+    claim_hash = str(getattr(cascade_result, "claim_hash", "") or attestation.claim_hash)
+    if write_barrier is not None:
+        decision = write_barrier.evaluate_write(
+            claim_hash=claim_hash,
+            attestation=attestation,
+            source_taint=attestation.taint_flags,
+            origin=EpistemicOrigin.LOCAL_VERIFIED,
+        )
+        if not decision.allowed:
+            raise EpistemicViolationError(
+                f"compile_oneshot_verified_macro: write barrier rejected ({decision.reason})"
+            )
+    elif identity_or_seed is not None:
+        if attestation.claim_hash != claim_hash:
+            raise EpistemicViolationError("compile_oneshot_verified_macro: claim_hash mismatch")
+        if not attestation.verify(identity_or_seed):
+            raise EpistemicViolationError("compile_oneshot_verified_macro: invalid attestation mac_128")
+
+    # Extract candidate code, entrypoint, ops, signature
+    if isinstance(candidate, str):
+        code = candidate
+        entrypoint = "solve"
+        ops: tuple[str, ...] = ("oneshot:ast_macro",)
+        cand_sig = task_signature
+        cand_pre = tuple(preconditions)
+        cand_post = tuple(postconditions)
+    elif isinstance(candidate, dict):
+        code = str(candidate.get("code", ""))
+        entrypoint = str(candidate.get("entrypoint", "solve") or "solve")
+        ops = tuple(str(o) for o in candidate.get("ops", ()) if str(o).strip()) or ("oneshot:ast_macro",)
+        cand_sig = str(task_signature or candidate.get("task_signature") or candidate.get("err_signature") or "")
+        cand_pre = tuple(preconditions or candidate.get("preconditions", ()))
+        cand_post = tuple(postconditions or candidate.get("postconditions", ()))
+    else:
+        code = str(getattr(candidate, "code", ""))
+        entrypoint = str(getattr(candidate, "entrypoint", "solve") or "solve")
+        raw_ops = getattr(candidate, "ops", ()) or ()
+        ops = tuple(str(o) for o in raw_ops if str(o).strip()) or ("oneshot:ast_macro",)
+        cand_sig = str(
+            task_signature
+            or getattr(candidate, "task_signature", "")
+            or getattr(candidate, "hypothesis_id", "")
+            or getattr(candidate, "candidate_id", "")
+        )
+        cand_pre = tuple(preconditions or getattr(candidate, "preconditions", ()))
+        cand_post = tuple(postconditions or getattr(candidate, "postconditions", ()))
+
+    if not code.strip():
+        raise EpistemicViolationError("compile_oneshot_verified_macro: candidate code is empty")
+
+    # Pre-compile into safe O(1) pure-AST callable immediately
+    compiled_fn = compile_safe_ast_function(code, entrypoint=entrypoint)
+    subtrees = canonical_ast_subtrees(code, min_nodes=2, max_nodes=48)
+    ast_pat = subtrees[0] if subtrees else _alpha_rename_ast_node(ast.parse(code))
+
+    if not cand_pre or not cand_post:
+        inf_pre, inf_post = _infer_default_assertions(sample_input=sample_input, sample_output=sample_output)
+        if not cand_pre:
+            cand_pre = inf_pre
+        if not cand_post:
+            cand_post = inf_post
+
+    eff_sig = cand_sig or f"ast:{_canonical_hash(ast_pat, person=b'sd-msig', digest_size=8)}"
+    body = json.dumps(
+        {
+            "sig": eff_sig,
+            "ops": list(ops),
+            "code": code.strip(),
+            "pre": list(cand_pre),
+            "post": list(cand_post),
+        },
+        sort_keys=True,
+    )
+    ch = _canonical_hash(body, person=b"sd-mac1", digest_size=12)
+    mid = f"macro_{ch[:10]}"
+
+    macro = CompiledSkillMacro(
+        macro_id=mid,
+        err_signature=eff_sig,
+        ops=ops,
+        ast_pattern=ast_pat,
+        support=1,
+        content_hash=ch,
+        code=code,
+        entrypoint=entrypoint,
+        task_signature=eff_sig,
+        preconditions=cand_pre,
+        postconditions=cand_post,
+        origin=EpistemicOrigin.LOCAL_VERIFIED.name,
+        attestation_mac_hex=attestation.mac_128.hex(),
+        claim_hash=claim_hash,
+        compiled_online=True,
+        compiled_at_sleep_round=library.sleep_rounds if library is not None else 0,
+    )
+
+    if library is not None:
+        library.register_compiled_macro(macro, compiled_fn=compiled_fn)
+        library.record_verified_trace(
+            task_name=f"oneshot:{eff_sig}:{ch[:8]}",
+            ops=ops,
+            code=code,
+            verified=True,
+        )
+
+    if basal_ganglia_gate is not None:
+        dim = int(getattr(basal_ganglia_gate, "dim", 64))
+        vec = feature_vec if feature_vec is not None else _ops_to_vector(eff_sig, (*ops, ast_pat[:64]), dim)
+        basal_ganglia_gate.record_verified_outcome(
+            slot_i=int(slot_idx) % int(getattr(basal_ganglia_gate, "num_slots", 1)),
+            x_t=vec,
+            reward=float(reward),
+            origin=EpistemicOrigin.LOCAL_VERIFIED,
+            attestation=attestation,
+            claim_hash=claim_hash,
+            identity_or_seed=identity_or_seed,
+            write_barrier=write_barrier,
+        )
+
+    return macro
 
 
 def compile_skill_macros(
@@ -785,7 +1275,7 @@ def compile_skill_macros(
     min_support: int = 1,
 ) -> tuple[CompiledSkillMacro, ...]:
     """Compile verified traces and StepJEPA transitions into reusable ``CompiledSkillMacro`` entries."""
-    compiled: dict[str, CompiledSkillMacro] = {}
+    compiled: dict[str, CompiledSkillMacro] = {m.macro_id: m for m in library.compiled_macros}
 
     # 1. Promote verified StepJEPA fix trajectories (strictly verified_pass == True)
     for tr in transitions:
@@ -841,9 +1331,12 @@ def compile_skill_macros(
 __all__ = [
     "AbstractionLibrary",
     "CompiledSkillMacro",
+    "MacroExecutionResult",
     "PrimitiveSpec",
     "SleepAbstractionReport",
     "VerifiedTrace",
     "canonical_ast_subtrees",
+    "check_macro_assertions",
+    "compile_oneshot_verified_macro",
     "compile_skill_macros",
 ]
