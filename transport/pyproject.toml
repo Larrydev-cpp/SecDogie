@@ -12,14 +12,11 @@ license = { text = "MIT" }
 dependencies = ["secdogie-identity"]
 
 [project.optional-dependencies]
-# WebRTC between your own devices (rtc.py, pairing_session.py, mesh_rtc.py) and
-# the signaling gateway you can run yourself (signal_server.py).
-# Guard against cryptography>=51 / pyopenssl>=26.5 breaking aiortc DTLS handshakes.
-webrtc = ["aiortc>=1.9", "websockets>=13", "cryptography<51", "pyopenssl<26.5"]
+# Native QUIC peer transport acceleration (optional; pure-Python RFC 9000 framed QUIC works out of the box).
+quic = ["aioquic>=1.2"]
 
 [project.scripts]
 secdogie-relay = "secdogie_transport.relay_node:main"
-secdogie-signal = "secdogie_transport.signal_server:main"
 
 [tool.setuptools.packages.find]
 include = ["secdogie_transport*"]

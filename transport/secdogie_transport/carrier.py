@@ -5,11 +5,10 @@ the DID signature, optional sealing, the per-sender replay window and the
 roaming rules. What it does NOT need to own is the pipe a frame travels on. This
 module is that seam:
 
-  * `Carrier` -- one kind of pipe (UDP today; QUIC, WebRTC DataChannel and
-    TLS/TCP later). A carrier moves opaque bytes to and from `(host, port)`
-    addresses. It authenticates nothing, and nothing above it trusts it: a frame
-    is believed because of its signature, never because of the carrier it came
-    on.
+  * `Carrier` -- one kind of pipe (UDP, QUIC, and TLS/TCP). A carrier moves
+    opaque bytes to and from `(host, port)` addresses. It authenticates
+    nothing, and nothing above it trusts it: a frame is believed because of its
+    signature, never because of the carrier it came on.
   * `CarrierSet` -- several carriers under one transport. Every inbound frame
     is tagged with the carrier it arrived on, so a reply can go back the same
     way, and all inbound frames are handed up on ONE delivery thread, in
@@ -18,8 +17,8 @@ module is that seam:
     carrier receives on.
   * `MemoryNetwork` / `MemoryCarrier` -- an in-process network for headless
     tests and simulations, with per-address blocking to model a blocked path.
-  * `AsyncCarrierHost` -- one asyncio event loop on a daemon thread, for the
-    asyncio-based carriers to come (aiortc, aioquic). The rest of secdogie is
+  * `AsyncCarrierHost` -- one asyncio event loop on a daemon thread, for
+    asyncio-based carriers (e.g. aioquic). The rest of secdogie is
     threaded; carriers running on this loop hand frames to `CarrierSet`, whose
     delivery thread is never the loop thread, so a slow upper layer can never
     stall the loop.
@@ -29,7 +28,7 @@ Addresses: a bare carrier reports inbound frames as `(host, port)`. A
 `addr[1]` keeps working unchanged. `send(host, port, data, carrier=None)` uses
 the primary carrier when no kind is named.
 
-No new crypto, no obfuscation: a carrier is a pipe, and its own security (DTLS,
+No new crypto, no obfuscation: a carrier is a pipe, and its own security (QUIC,
 TLS) is defence in depth on top of the signed frames, never a replacement.
 """
 from __future__ import annotations
@@ -302,7 +301,7 @@ class MemoryCarrier(Carrier):
 class AsyncCarrierHost:
     """One asyncio event loop on a daemon thread, for asyncio-based carriers.
 
-    The carriers that will run here (aiortc, aioquic) are asyncio libraries;
+    The carriers that run here (e.g. aioquic) are asyncio libraries;
     the transport and everything above it are threaded. This host is the one
     boundary between the two:
 

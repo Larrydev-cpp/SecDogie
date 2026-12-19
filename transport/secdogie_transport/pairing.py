@@ -1,17 +1,17 @@
-"""Pairing one of your own devices into your mesh, over WebRTC.
+"""Pairing one of your own devices into your mesh over an encrypted P2P channel.
 
 The mesh is made of your own devices. A new one joins like this:
 
   1. A device already in the mesh makes an **invite**: a short-lived signed
      statement with the mesh's name, the inviter's DID, a one-time room at the
-     signaling gateway, and where that gateway is. It travels as a link.
-  2. On the new device the link opens a page. The person reads who invites
-     and clicks **agree**. Nothing connects before that click.
-  3. The two devices open a WebRTC data channel through the room. Each then
-     sends a **bind**: its DID, a nonce, and the DTLS fingerprints it sees
-     (its own and the other side's), signed. If someone sat in the middle of
-     the signaling, the fingerprints do not match and pairing stops.
-  4. Both screens show the same six-digit **check code**, derived from both
+     introduction gateway, and where that gateway is. It travels as a link.
+  2. On the new device the link opens the pairing flow. The person reads who
+     invites and confirms. Nothing connects before explicit confirmation.
+  3. The two devices open an encrypted P2P channel. Each then sends a **bind**:
+     its DID, a nonce, and the transport key fingerprints it sees (its own and
+     the other side's), signed. If someone sat in the middle, the fingerprints
+     do not match and pairing stops.
+  4. Both devices show the same six-digit **check code**, derived from both
      binds. The person compares them and confirms on the inviting device. An
      invite link that leaked cannot add a stranger's device, because the code
      on the device in your hand would differ.
@@ -19,13 +19,12 @@ The mesh is made of your own devices. A new one joins like this:
      The new device keeps it, and any node can verify it against the mesh's
      owners.
 
-The signaling gateway only introduces the two devices. It never sees a key or
-the data channel's content, and it cannot add a device: every statement here
-is signed, and the fingerprints bind the channel to the signers.
+Any introduction helper only introduces the two devices. It never sees a key or
+the encrypted channel's content, and it cannot add a device: every statement
+here is signed, and the fingerprints bind the channel to the signers.
 
 Every field is a string or an integer (never a float), so the canonical JSON
-is the same bytes in Python and in the browser. ``webrtc/client/pairing.js``
-mirrors this module; ``fixtures/vectors/pairing.json`` locks the two together.
+is deterministic across runtimes.
 
 Pure and deterministic; reuses the identity signing helpers (no new crypto).
 """
@@ -76,8 +75,8 @@ def _name(name) -> str:
 
 
 def normalize_fingerprint(text) -> str:
-    """A DTLS certificate fingerprint as 64 lower-case hex digits. SDP writes it
-    as ``sha-256 AB:CD:...``; anything that is not a SHA-256 fingerprint is ''."""
+    """A transport certificate/key fingerprint as 64 lower-case hex digits. Accepts
+    optional ``sha-256 AB:CD:...`` formatting; anything else returns ''."""
     if not isinstance(text, str):
         return ""
     t = text.strip().lower()
@@ -152,8 +151,8 @@ def verify_invite(obj, *, now: float | None = None, clock=time.time) -> Checked:
 
 def create_bind(identity: Identity, *, invite_id: str, role: str, nonce: str, local_fp: str, remote_fp: str,
                 name: str = "", clock=time.time) -> dict:
-    """Sign what this side sees of the data channel: its own DTLS fingerprint
-    and the other side's, with a fresh nonce."""
+    """Sign what this side sees of the encrypted channel: its own key
+    fingerprint and the other side's, with a fresh nonce."""
     local, remote = normalize_fingerprint(local_fp), normalize_fingerprint(remote_fp)
     if role not in (INVITER, DEVICE):
         raise ValueError("role is inviter or device")

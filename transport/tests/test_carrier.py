@@ -117,7 +117,7 @@ def test_carrier_set_rules():
         with pytest.raises(TypeError):
             CarrierSet(s)
         with pytest.raises(ValueError):
-            s.send("x", 1, b"y", carrier="webrtc")
+            s.send("x", 1, b"y", carrier="quic")
     finally:
         udp.close()
         m1.close()
@@ -197,7 +197,7 @@ def test_unauthorized_signer_on_the_memory_carrier_is_dropped(pair):
 
 def test_route_to_a_carrier_this_node_lacks_is_refused(pair):
     a, b, _ = pair
-    a.transport.set_peer_endpoint(b.did, "192.0.2.1", 443, carrier="webrtc")
+    a.transport.set_peer_endpoint(b.did, "192.0.2.1", 443, carrier="quic")
     assert not a.transport.route(a.did, b.did, b"nowhere")
 
 
@@ -331,7 +331,7 @@ def test_async_host_stop_cancels_pending_and_refuses_new_work():
 
 class LoopCarrier(Carrier):
     """A toy asyncio carrier: frames are handed over on the event loop thread,
-    as aiortc / aioquic callbacks will be."""
+    as aioquic callbacks will be."""
 
     kind = "aio"
     reliable = True

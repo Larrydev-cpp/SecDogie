@@ -1,11 +1,10 @@
 """Your own devices as one mesh: where two of them meet, how each end of a link
 proves itself, and the roster of who belongs (PLAN.md, "Your own devices").
 
-  room      each pair of devices meets in its own room on the signaling
-            gateway, derived from the mesh and the two DIDs, so both ends can
-            work it out and the gateway's rooms of two fit exactly
-  hello     once the WebRTC data channel is open, each side signs who it is
-            and the DTLS certificate fingerprints it sees (as the pairing bind
+  room      each pair of devices meets at a deterministic rendezvous room
+            derived from the mesh and the two DIDs, so both ends agree
+  hello     once the encrypted P2P channel is open, each side signs who it is
+            and the transport key fingerprints it sees (as the pairing bind
             does), plus its admission; a mismatch means someone is between
             the two devices
   roster    the owners of the mesh and every admission they signed; devices
@@ -15,8 +14,7 @@ proves itself, and the roster of who belongs (PLAN.md, "Your own devices").
 Who may be on a link: an owner, or a device holding an admission an owner
 signed for this mesh. Anyone else, however they reached the room, is refused
 at the hello. Pure functions and a small class: no sockets, no clock unless
-given one. webrtc/client/meshlink.js mirrors this byte for byte
-(fixtures/vectors/meshlink.json).
+given one.
 """
 from __future__ import annotations
 
