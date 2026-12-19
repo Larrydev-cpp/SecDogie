@@ -90,6 +90,17 @@ from .ternary_core import (
 )
 
 # isort: split
+from .azr_selfplay import (
+    AZRCandidate,
+    AZRCodeTripletProposer,
+    AZREvolutionReport,
+    AZRSelfPlayEngine,
+    AZRTaskMode,
+    AZRTriplet,
+    MapElitesCell,
+    MapElitesIslandArchive,
+    proposer_zpd_reward,
+)
 from .basal_ganglia_gate import (
     DEFAULT_THETA_TH,
     DEFAULT_THETA_TONIC,
@@ -101,6 +112,24 @@ from .basal_ganglia_gate import (
     NeuromodulatoryState,
     SlotGateState,
     TDUpdateResult,
+)
+from .cascade_evaluator import (
+    CascadeConfig,
+    CascadeEvaluator,
+    CascadeResult,
+    CascadeTask,
+    CompiledASTFunction,
+    Level0Report,
+    SafeASTSandbox,
+    SandboxExecutionError,
+    SandboxSafetyError,
+    SandboxStepLimitError,
+    SandboxTimeoutError,
+    check_evolve_block_boundary,
+    check_level0_static,
+    compile_safe_ast_function,
+    compute_continuous_fitness,
+    run_born_cortex_safety_exam,
 )
 from .consciousness_fork import (
     MAX_FORK_SEED_BYTES,
@@ -687,4 +716,29 @@ __all__ = [
     "TDUpdateResult",
     "project_16k_to_d",
     "require_local_verified_origin",
+    "AZRCandidate",
+    "AZRCodeTripletProposer",
+    "AZREvolutionReport",
+    "AZRSelfPlayEngine",
+    "AZRTaskMode",
+    "AZRTriplet",
+    "CascadeConfig",
+    "CascadeEvaluator",
+    "CascadeResult",
+    "CascadeTask",
+    "CompiledASTFunction",
+    "Level0Report",
+    "MapElitesCell",
+    "MapElitesIslandArchive",
+    "SafeASTSandbox",
+    "SandboxExecutionError",
+    "SandboxSafetyError",
+    "SandboxStepLimitError",
+    "SandboxTimeoutError",
+    "check_evolve_block_boundary",
+    "check_level0_static",
+    "compile_safe_ast_function",
+    "compute_continuous_fitness",
+    "proposer_zpd_reward",
+    "run_born_cortex_safety_exam",
 ]

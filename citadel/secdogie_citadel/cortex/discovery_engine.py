@@ -3565,6 +3565,44 @@ class AutonomousDiscoveryEngine:
         finally:
             station.close()
 
+    def create_azr_selfplay_engine(
+        self,
+        *,
+        num_islands: int = 4,
+        seed: int = 42,
+        bg_gate: Any | None = None,
+        cascade_config: Any | None = None,
+    ) -> Any:
+        """Create an ``AZRSelfPlayEngine`` sharing this engine's abstractions, memory pool, and identity."""
+        from .azr_selfplay import AZRSelfPlayEngine
+
+        return AZRSelfPlayEngine(
+            num_islands=num_islands,
+            seed=seed,
+            abstractions=self.abstractions,
+            bg_gate=bg_gate,
+            memory_pool=self.memory_pool,
+            identity_or_seed=self.identity,
+            cascade_config=cascade_config,
+        )
+
+    def run_azr_selfplay(
+        self,
+        *,
+        generations: int = 10,
+        num_islands: int = 4,
+        budget_sec: float = 15.0,
+        seed: int = 42,
+        bg_gate: Any | None = None,
+    ) -> Any:
+        """Run bounded AZR boundary self-play + MAP-Elites + 1-shot online macro compilation."""
+        engine = self.create_azr_selfplay_engine(
+            num_islands=num_islands,
+            seed=seed,
+            bg_gate=bg_gate,
+        )
+        return engine.run_evolution(generations=generations, budget_sec=budget_sec)
+
 
 def run_specialized_mesh_cycle(
     seed: DiscoverySeed,

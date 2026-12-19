@@ -17,10 +17,15 @@ from __future__ import annotations
 
 from .abstraction_library import (
     AbstractionLibrary,
+    CompiledSkillMacro,
+    MacroExecutionResult,
     PrimitiveSpec,
     SleepAbstractionReport,
     VerifiedTrace,
     canonical_ast_subtrees,
+    check_macro_assertions,
+    compile_oneshot_verified_macro,
+    compile_skill_macros,
 )
 from .code_builder import (
     CodeBuildResult,
@@ -263,4 +268,9 @@ __all__ = [
     "traces_to_bricks",
     "verify_spark",
     "weightiest",
+    "CompiledSkillMacro",
+    "MacroExecutionResult",
+    "check_macro_assertions",
+    "compile_oneshot_verified_macro",
+    "compile_skill_macros",
 ]
