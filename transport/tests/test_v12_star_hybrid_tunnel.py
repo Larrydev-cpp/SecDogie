@@ -1,19 +1,16 @@
 """Phase 3 unit tests: Hub-and-Spoke star topology, 3-tier auto-fallback encrypted
-tunnel (LAN -> WebRTC P2P -> E2EE blind relay), and seq_id resumable idempotent queue.
+tunnel (LAN -> QUIC P2P -> E2EE blind relay), and seq_id resumable idempotent queue.
 """
 from __future__ import annotations
 
 import pytest
-from secdogie_identity import Identity
 from secdogie_transport.hybrid_tunnel import (
     TIER_LAN,
+    TIER_QUIC,
     TIER_RELAY,
-    TIER_WEBRTC,
     HybridTunnel,
     tier_label,
 )
-from secdogie_transport.mesh_rtc import MeshNode
-from secdogie_transport.pairing import create_admission
 from secdogie_transport.star import (
     ROLE_HUB,
     ROLE_SPOKE,
@@ -46,7 +43,7 @@ def test_star_topology_enforces_single_hub_and_spoke_pinning():
 
     spoke = StarTopology(spoke_did, role=ROLE_SPOKE, hub_did=hub_did)
     assert not spoke.is_hub
-    spoke.register_peer(hub_did, role=ROLE_HUB, name="Main PC", tier=TIER_WEBRTC)
+    spoke.register_peer(hub_did, role=ROLE_HUB, name="Main PC", tier=TIER_QUIC)
     assert spoke.can_accept_control_from(hub_did) is True
     assert spoke.can_accept_control_from(foreign_hub) is False
     assert spoke.can_accept_evolution_from(hub_did) is True
@@ -88,11 +85,11 @@ def test_sequenced_frame_queue_resumes_after_disconnect_and_receiver_is_idempote
     assert q.pending_count == 0
 
 
-def test_hybrid_tunnel_auto_degrades_lan_to_webrtc_to_e2ee_relay_and_upgrades_back():
+def test_hybrid_tunnel_auto_degrades_lan_to_quic_to_e2ee_relay_and_upgrades_back():
     now = [100.0]
     sent: list[tuple[str, int]] = []
     lan_ok = [True]
-    webrtc_ok = [True]
+    quic_ok = [True]
     relay_ok = [True]
 
     def send_lan(peer, frame):
@@ -101,11 +98,11 @@ def test_hybrid_tunnel_auto_degrades_lan_to_webrtc_to_e2ee_relay_and_upgrades_ba
             return True, 1, ""
         return False, None, "lan unreachable"
 
-    def send_webrtc(peer, frame):
-        if webrtc_ok[0]:
-            sent.append((TIER_WEBRTC, frame["seq_id"]))
+    def send_quic(peer, frame):
+        if quic_ok[0]:
+            sent.append((TIER_QUIC, frame["seq_id"]))
             return True, 28, ""
-        return False, None, "ice failed"
+        return False, None, "quic unreachable"
 
     def send_relay(peer, frame):
         if relay_ok[0]:
@@ -114,10 +111,10 @@ def test_hybrid_tunnel_auto_degrades_lan_to_webrtc_to_e2ee_relay_and_upgrades_ba
         return False, None, "relay offline"
 
     tunnel = HybridTunnel(
-        senders={TIER_LAN: send_lan, TIER_WEBRTC: send_webrtc, TIER_RELAY: send_relay},
+        senders={TIER_LAN: send_lan, TIER_QUIC: send_quic, TIER_RELAY: send_relay},
         probes={
             TIER_LAN: lambda peer: (lan_ok[0], 1 if lan_ok[0] else None),
-            TIER_WEBRTC: lambda peer: (webrtc_ok[0], 25 if webrtc_ok[0] else None),
+            TIER_QUIC: lambda peer: (quic_ok[0], 25 if quic_ok[0] else None),
         },
         failure_threshold=2,
         upgrade_cooldown=10.0,
@@ -130,17 +127,19 @@ def test_hybrid_tunnel_auto_degrades_lan_to_webrtc_to_e2ee_relay_and_upgrades_ba
     r1 = tunnel.send(peer, {"m": "control", "sig": "ed25519:ok"})
     assert r1.ok and r1.tier == TIER_LAN and r1.rtt_ms == 1
 
-    # LAN drops: 1st failure stays on LAN, 2nd failure auto-degrades to WebRTC and delivers
+    # LAN drops: 1st failure stays on LAN, 2nd failure auto-degrades to QUIC P2P and delivers
     lan_ok[0] = False
     r2 = tunnel.send(peer, {"m": "control", "sig": "ed25519:ok"})
     assert not r2.ok and r2.tier == TIER_LAN
     r3 = tunnel.send(peer, {"m": "control", "sig": "ed25519:ok"})
-    assert r3.ok and r3.tier == TIER_WEBRTC and r3.degraded_from == TIER_LAN
+    assert r3.ok and r3.tier == TIER_QUIC and r3.degraded_from == TIER_LAN
+    assert tier_label(TIER_QUIC, "en") == "QUIC P2P"
+    assert tier_label(TIER_QUIC, "zh") == "QUIC P2P"
 
-    # WebRTC drops too: auto-degrades to Tier 3 (E2EE blind relay)
-    webrtc_ok[0] = False
+    # QUIC drops too: auto-degrades to Tier 3 (E2EE blind relay)
+    quic_ok[0] = False
     r4 = tunnel.send(peer, {"m": "control", "sig": "ed25519:ok"})
-    assert not r4.ok and r4.tier == TIER_WEBRTC
+    assert not r4.ok and r4.tier == TIER_QUIC
 
     # Relay strictly refuses unencrypted plaintext frames!
     r_plain = tunnel.send(peer, {"m": "control", "body": "plaintext-only"})
@@ -190,27 +189,24 @@ def test_fleet_coordinator_hub_dispatches_and_spoke_holds():
     assert spoke_sent == []  # Spokes never dispatch tasks unilaterally
 
 
-def test_mesh_node_snapshot_exposes_star_role_tier_and_unacked():
-    owner = Identity.generate()
-    device = Identity.generate()
-    peer = Identity.generate()
-    adm_self = create_admission(owner, "home", device.did, invite_id="1" * 32, name="Hub PC")
-    adm_peer = create_admission(owner, "home", peer.did, invite_id="2" * 32, name="Phone")
+def test_star_topology_and_hybrid_tunnel_snapshot_exposes_role_tier_and_unacked():
+    hub_did = "did:key:hub-pc"
+    peer_did = "did:key:phone-peer"
 
-    node = MeshNode(
-        device,
-        mesh="home",
-        owners=[owner.did],
-        admission=adm_self,
-        admissions=[adm_peer],
-        signal_url="ws://127.0.0.1:8765",
-        role=ROLE_HUB,
-        default_tier=TIER_LAN,
+    star = StarTopology(hub_did, role=ROLE_HUB)
+    star.register_peer(peer_did, role=ROLE_SPOKE, name="Phone", tier=TIER_QUIC)
+    tunnel = HybridTunnel(
+        senders={
+            TIER_LAN: lambda peer, frame: (True, 1, ""),
+            TIER_QUIC: lambda peer, frame: (True, 12, ""),
+        }
     )
-    snap = node.snapshot()
-    assert snap["role"] == ROLE_HUB
-    assert len(snap["devices"]) == 1
-    d = snap["devices"][0]
-    assert d["did"] == peer.did
-    assert d["tier"] == TIER_LAN
-    assert d["unacked"] == 0
+    outcome = tunnel.send(peer_did, {"m": "sync", "sig": "ed25519:ok"})
+    assert outcome.ok and outcome.tier == TIER_LAN
+    tunnel.ack(peer_did, outcome.seq_id)
+
+    snap = tunnel.status_snapshot(lang="en")
+    assert peer_did in snap
+    assert snap[peer_did]["tier"] == TIER_LAN
+    assert snap[peer_did]["unacked"] == 0
+    assert star.snapshot()["role"] == ROLE_HUB

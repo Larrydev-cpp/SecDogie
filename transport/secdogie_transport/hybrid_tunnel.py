@@ -3,15 +3,15 @@
 Every Hub <-> Spoke link tries the fastest local path first and degrades
 automatically without dropping frames or compromising end-to-end encryption:
 
-- **Tier 1 (``lan``)**: mDNS + LAN direct QUIC/WSS (< 1 ms, zero external hops).
-- **Tier 2 (``webrtc``)**: WebRTC P2P ICE/STUN hole-punching (~15-60 ms).
-- **Tier 3 (``relay``)**: Self-hosted encrypted blind relay (``secdogie-tunnel``),
-  forwarding only DID-signed E2EE ciphertext frames (the relay can never read
+- **Tier 1 (``lan``)**: mDNS + LAN direct QUIC (< 1 ms, zero external hops).
+- **Tier 2 (``quic``)**: Direct Ed25519-authenticated QUIC P2P (~15-60 ms).
+- **Tier 3 (``relay``)**: Self-hosted encrypted blind QUIC relay (``secdogie-tunnel``),
+  forwarding only opaque E2EE ciphertext datagrams (the relay can never read
   plaintext or forge frames).
 
 On consecutive failures, ``HybridTunnel`` smoothly degrades
-``lan -> webrtc -> relay``. After ``upgrade_cooldown`` seconds, ``probe_upgrade``
-probes higher tiers and automatically promotes back to ``webrtc`` or ``lan``
+``lan -> quic -> relay``. After ``upgrade_cooldown`` seconds, ``probe_upgrade``
+probes higher tiers and automatically promotes back to ``quic`` or ``lan``
 when direct connectivity returns (e.g., phone comes back onto home Wi-Fi).
 """
 from __future__ import annotations
@@ -23,19 +23,19 @@ from dataclasses import dataclass, field
 from .star import SequencedFrameQueue
 
 TIER_LAN = "lan"
-TIER_WEBRTC = "webrtc"
+TIER_QUIC = "quic"
 TIER_RELAY = "relay"
-TIER_ORDER = (TIER_LAN, TIER_WEBRTC, TIER_RELAY)
+TIER_ORDER = (TIER_LAN, TIER_QUIC, TIER_RELAY)
 
 TIER_LABELS = {
     "zh": {
         TIER_LAN: "LAN 直连",
-        TIER_WEBRTC: "WebRTC P2P",
+        TIER_QUIC: "QUIC P2P",
         TIER_RELAY: "E2EE 加密中继",
     },
     "en": {
         TIER_LAN: "LAN direct",
-        TIER_WEBRTC: "WebRTC P2P",
+        TIER_QUIC: "QUIC P2P",
         TIER_RELAY: "E2EE relay",
     },
 }
@@ -225,7 +225,7 @@ class HybridTunnel:
         return outcomes
 
     def probe_upgrade(self, peer_did: str, *, force: bool = False) -> str:
-        """Probe higher tiers (e.g. relay -> webrtc -> lan) and promote on success."""
+        """Probe higher tiers (e.g. relay -> quic -> lan) and promote on success."""
         st = self.status_of(peer_did)
         now = float(self._clock())
         if not force and (now - st.last_probe) < self.upgrade_cooldown:
@@ -273,7 +273,7 @@ __all__ = [
     "TIER_LABELS",
     "TIER_LAN",
     "TIER_ORDER",
+    "TIER_QUIC",
     "TIER_RELAY",
-    "TIER_WEBRTC",
     "tier_label",
 ]

@@ -1,4 +1,4 @@
-"""Pairing one of your own devices: the invite, the bind that ties the WebRTC
+"""Pairing one of your own devices: the invite, the bind that ties the encrypted
 channel to the two keys, the check code both screens show, and the admission.
 
   * a whole pairing between two keys ends in an admission any node verifies;
@@ -31,7 +31,7 @@ from secdogie_transport.peerbook import OWN, PeerBook
 
 OWNER, PHONE, STRANGER = (Identity.generate() for _ in range(3))
 T0 = 1_800_000_000
-FP_A = "sha-256 " + ":".join(["AB"] * 32)  # as SDP writes it
+FP_A = "sha-256 " + ":".join(["AB"] * 32)  # colon-separated sha-256 fingerprint format
 FP_B = "cd" * 32
 FP_M = "ee" * 32  # a middleman's certificate
 N1, N2 = "01" * 16, "02" * 16
@@ -66,7 +66,7 @@ def test_a_whole_pairing_ends_in_an_admission_any_node_verifies():
 
 def test_someone_in_the_middle_of_the_signaling_is_caught():
     inv = _invite()
-    # the middleman terminates DTLS on both sides: each device sees FP_M as the other's certificate
+    # the middleman terminates TLS on both sides: each device sees FP_M as the other's certificate
     from_phone = create_bind(PHONE, invite_id=inv["invite_id"], role=DEVICE, nonce=N2, local_fp=FP_B, remote_fp=FP_M,
                              clock=lambda: T0)
     seen = verify_bind(from_phone, invite=inv, expect_role=DEVICE, my_local_fp=FP_A, my_remote_fp=FP_M, now=T0)

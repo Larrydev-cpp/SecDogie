@@ -18,8 +18,8 @@ from .failover import FailoverTransport
 from .hybrid_tunnel import (
     TIER_LAN,
     TIER_ORDER,
+    TIER_QUIC,
     TIER_RELAY,
-    TIER_WEBRTC,
     HybridTunnel,
     PeerLinkStatus,
     SendOutcome,
@@ -28,6 +28,22 @@ from .hybrid_tunnel import (
 from .membership import MembershipView, PeerRecord, gossip_round
 from .mux import ChannelMux
 from .peer import PeerIdentity
+from .quic_peer import (
+    ALPN_SKILL_SYNC,
+    HAS_AIOQUIC,
+    QUIC_SHORT_HEADER_FLAGS,
+    QUIC_VERSION_1,
+    BlindQuicRelay,
+    InProcessQuicBus,
+    QuicAuthError,
+    QuicConnection,
+    QuicError,
+    QuicNodeId,
+    QuicPeer,
+    QuicStreamFrame,
+    QuicTransportError,
+    is_valid_quic_ciphertext,
+)
 from .relay import RelayClient, RelayService
 from .rendezvous import RendezvousClient, RendezvousLink, RendezvousServer, RendezvousService
 from .revocation_gossip import REVOCATION_GOSSIP, RevocationGossip
@@ -47,9 +63,23 @@ from .transport import HubTransport, Transport
 from .udp import DirectTransport, DirectUDPTransport, UDPChannel
 from .upgrade import DirectUpgrader, UpgradeState
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 __all__ = [
+    "ALPN_SKILL_SYNC",
+    "HAS_AIOQUIC",
+    "QUIC_SHORT_HEADER_FLAGS",
+    "QUIC_VERSION_1",
+    "BlindQuicRelay",
+    "InProcessQuicBus",
+    "QuicAuthError",
+    "QuicConnection",
+    "QuicError",
+    "QuicNodeId",
+    "QuicPeer",
+    "QuicStreamFrame",
+    "QuicTransportError",
+    "is_valid_quic_ciphertext",
     "PeerIdentity",
     "Endpoint",
     "EndpointSet",
@@ -98,7 +128,7 @@ __all__ = [
     "PeerLinkStatus",
     "SendOutcome",
     "TIER_LAN",
-    "TIER_WEBRTC",
+    "TIER_QUIC",
     "TIER_RELAY",
     "TIER_ORDER",
     "tier_label",
