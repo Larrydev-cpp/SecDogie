@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import signal
@@ -24,6 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from secdogie_citadel.cortex import (
     MODALITY_EPISODE,
     MODALITY_SLEEP_CONSOLIDATED,
@@ -32,7 +34,10 @@ from secdogie_citadel.cortex import (
     TAINT_SHADOW_ROLLOUT,
     TAINT_UNTRUSTED_WEB,
     VALID_TRACK_FILTERS,
+    AbstentionDecision,
+    AbstentionGate,
     AutonomousDiscoveryEngine,
+    BasalGangliaGate,
     BeliefEntry,
     BlanketObservation,
     BoundaryShiftReport,
@@ -42,13 +47,18 @@ from secdogie_citadel.cortex import (
     DiscoverySeed,
     DiscoveryTickReport,
     DynamicSocraticArcGate,
+    EpistemicOrigin,
     EpistemicWriteBarrier,
     FrontierReasoningResult,
     FrontierTask,
+    GateAction,
+    GaussGateKernel,
     HippocampalAnchor,
     HippocampalAnchorStore,
+    Hippocampus,
     HippoPPRGraph,
     InquiryIntent,
+    LowRankGaussianManifold,
     MarkovBlanketProbe,
     MeshDiscoveryReport,
     MeshResearchReport,
@@ -61,6 +71,7 @@ from secdogie_citadel.cortex import (
     ResearchStation,
     RVQ16KQuantizer,
     SelfModel,
+    StreamingCUSUMDetector,
     UnifiedFrontierReasoner,
     VerifierAttestation,
     canonical_claim_hash,
@@ -68,10 +79,17 @@ from secdogie_citadel.cortex import (
     format_discovery_proactive_message,
     format_research_brief,
     pack_header_flags,
+    project_16k_to_d,
     run_mesh_research_campaign,
     run_specialized_mesh_cycle,
 )
-from secdogie_citadel.mind import AbstractionLibrary, SleepAbstractionReport
+from secdogie_citadel.mind import (
+    AbstractionLibrary,
+    BroadcastCandidate,
+    BroadcastEvent,
+    SleepAbstractionReport,
+    WorkingMemory,
+)
 from secdogie_identity import Identity
 
 from .ambient_stream import AmbientStreamAbsorber
@@ -187,6 +205,8 @@ class ModeHysteresisController:
         force_sleep: bool = False,
         working_load: float | None = None,
         consolidation_debt: float = 0.0,
+        lc_suggest_dmn: bool = False,
+        abstain_to_dmn: bool = False,
     ) -> CognitiveMode:
         """Advance hysteresis state by one micro-cycle and return the selected ``CognitiveMode``."""
         if working_load is not None:
@@ -203,6 +223,14 @@ class ModeHysteresisController:
             self._set_mode(CognitiveMode.SYNTHETIC_SLEEP)
             self.sleep_pressure = max(0.0, self.sleep_pressure - self.sleep_decay_per_tick)
             return self.mode
+
+        # AbstentionGate or Tonic LC-NE sustained unexpected uncertainty shifts deliberation to DMN
+        if abstain_to_dmn and self.mode is not CognitiveMode.SYNTHETIC_SLEEP:
+            self.idle_ticks += 1
+            return self._set_mode(CognitiveMode.DMN)
+        if lc_suggest_dmn and not human_called and not has_pending_goals and self.mode is not CognitiveMode.SYNTHETIC_SLEEP:
+            self.idle_ticks += 1
+            return self._set_mode(CognitiveMode.DMN)
 
         # External task demand overrides DMN/SLEEP when crossing task_enter_threshold
         if human_called or has_pending_goals or eff_load >= self.task_enter_threshold:
@@ -264,6 +292,11 @@ class MicroCycleReport:
     sleep_abstraction: SleepAbstractionReport | None = None
     discovery_report: DiscoveryTickReport | None = None
     research_report: ResearchCampaignReport | None = None
+    broadcast: BroadcastEvent | None = None
+    abstention: AbstentionDecision | None = None
+    g_gate: float = 0.0
+    cusum_u: float = 0.0
+    rho_da: float = 0.0
 
 
 @dataclass
@@ -361,7 +394,9 @@ class LifeDaemon:
         self.idle_ticks: int = 0
         self.sleep_cycles: int = 0
         self.pending_goals: list[PendingGoal] = []
-        self._cortical_state = None
+        self._cortical_state: np.ndarray | None = None
+        self._cortical_fast: np.ndarray | None = None
+        self._cortical_slow: np.ndarray | None = None
         self._dialogue_history: list[dict[str, object]] = []
         self._proactive_seq: int = 0
         self._proactive_records: list[dict[str, object]] = []
@@ -370,6 +405,25 @@ class LifeDaemon:
         self._anchor_confidence: dict[str, int] = {}
         self.write_barrier = EpistemicWriteBarrier(self.identity, min_proof_kind=ProofKind.LOCAL_DETERMINISTIC)
         self.calibrator = MetacognitiveCalibrator()
+        self.working_memory = WorkingMemory(capacity=5)
+        self.hippocampus = Hippocampus()
+        self.abstention_gate = AbstentionGate()
+        self.gauss_kernel = GaussGateKernel(
+            manifold=LowRankGaussianManifold.default_unit_ball(dim=self.cortex.dim),
+            cusum=StreamingCUSUMDetector(k_slack=1.5, h_steer=4.0, h_abort=8.0, max_rising_steer_steps=3),
+            dim=self.cortex.dim,
+        )
+        self.bg_gate = BasalGangliaGate(
+            num_slots=5,
+            dim=self.cortex.dim,
+            gauss_kernel=self.gauss_kernel,
+            write_barrier=self.write_barrier,
+            identity_or_seed=self.identity,
+        )
+        self.quarantine_count: int = 0
+        self._hippocampus_broadcast_receipts: int = 0
+        self.last_broadcast: BroadcastEvent | None = None
+        self.last_abstention: AbstentionDecision | None = None
         self.genesis: GenesisBootstrapper | None = None
         self.local_api: LocalLifeBridge | None = None
         self._load_last_record()
@@ -414,6 +468,10 @@ class LifeDaemon:
             num_plates=max(2, int(self.cfg.research_plates)),
         )
         self._research_spent_sec: float = 0.0
+        # Subscribe core cognitive consumers to Global Workspace broadcasts (100% fan-out)
+        self.working_memory.subscribe("SelfStateModel", self.self_model.observe_broadcast)
+        self.working_memory.subscribe("AbstentionGate", self.abstention_gate.observe_broadcast)
+        self.working_memory.subscribe("Hippocampus", self._on_hippocampus_broadcast)
         # Initial endogenous boundary probe (in-memory only until explicit persist)
         self.self_model.observe_blanket(
             self.blanket_probe.probe(
@@ -1642,6 +1700,56 @@ class LifeDaemon:
                 verified=bool(verified),
             )
 
+    def _on_hippocampus_broadcast(self, event: BroadcastEvent) -> None:
+        """GWT subscriber callback for Hippocampus (R6: never mutates durable memory on untrusted origins)."""
+        self._hippocampus_broadcast_receipts += 1
+        self._last_hippocampus_broadcast = event
+
+    def inject_cortical_perturbation(self, delta: np.ndarray | Sequence[float]) -> np.ndarray:
+        """Inject a controlled perturbation into fast/slow cortical state for Cross-Module PCI evaluation."""
+        with self._lock:
+            d_vec = np.asarray(delta, dtype=np.float32).ravel()[: self.cortex.dim]
+            if d_vec.size < self.cortex.dim:
+                d_vec = np.pad(d_vec, (0, self.cortex.dim - d_vec.size))
+            if self._cortical_fast is None:
+                self._cortical_fast = d_vec.copy()
+            else:
+                self._cortical_fast = (self._cortical_fast + d_vec).astype(np.float32)
+            if self._cortical_slow is None:
+                self._cortical_slow = d_vec.copy()
+            else:
+                self._cortical_slow = (self._cortical_slow + d_vec).astype(np.float32)
+            self._cortical_state = self._cortical_slow.copy()
+            self.cortex._cortical_fast = self._cortical_fast.copy()
+            self.cortex._cortical_slow = self._cortical_slow.copy()
+            return self._cortical_slow.copy()
+
+    def ingest_external_claim(
+        self,
+        claim_text: str,
+        *,
+        feature_vec: np.ndarray | Sequence[float] | None = None,
+        source_domain: str = "external_web",
+        salience: float = 0.45,
+        single_step_sigma_limit: float = 4.0,
+    ) -> dict[str, object]:
+        """Screen external web/research claims via slow-burn CUSUM and update quarantine telemetry + Tonic DA."""
+        with self._lock:
+            rec = self.research_station.ingest_external_claim(
+                claim_text,
+                feature_vec=feature_vec,
+                source_domain=source_domain,
+                salience=salience,
+                single_step_sigma_limit=single_step_sigma_limit,
+                mupc_network=self.reasoner.mupc,
+            )
+            self.quarantine_count = self.research_station.quarantine_count + self.reasoner.verifier.quarantine_count
+            self.bg_gate.update_tonic_da(
+                ece=self.calibrator.report(calibrated=True).ece,
+                quarantine_count=self.quarantine_count,
+            )
+            return dict(rec)
+
     def tick(
         self,
         *,
@@ -1652,6 +1760,10 @@ class LifeDaemon:
         working_load: float | None = None,
         consolidation_debt: float = 0.0,
         persist: bool = True,
+        sensory_override: np.ndarray | None = None,
+        extra_candidates: Sequence[BroadcastCandidate | dict[str, object]] = (),
+        prior_score: float | None = None,
+        distractor_spike: bool = False,
     ) -> MicroCycleReport:
         """Advance one continuous micro-cycle of consciousness (Task / DMN / Synthetic Sleep)."""
         with self._lock:
@@ -1663,6 +1775,10 @@ class LifeDaemon:
                 working_load=working_load,
                 consolidation_debt=consolidation_debt,
                 persist=persist,
+                sensory_override=sensory_override,
+                extra_candidates=extra_candidates,
+                prior_score=prior_score,
+                distractor_spike=distractor_spike,
             )
 
     def _tick_unlocked(
@@ -1675,6 +1791,10 @@ class LifeDaemon:
         working_load: float | None = None,
         consolidation_debt: float = 0.0,
         persist: bool = True,
+        sensory_override: np.ndarray | None = None,
+        extra_candidates: Sequence[BroadcastCandidate | dict[str, object]] = (),
+        prior_score: float | None = None,
+        distractor_spike: bool = False,
     ) -> MicroCycleReport:
         t0 = time.perf_counter()
         self.cycle_count += 1
@@ -1713,12 +1833,69 @@ class LifeDaemon:
             self._research_spent_sec += rep.elapsed_ms / 1000.0
             return rep
 
+        def _run_gated_cortex(raw_sensory: np.ndarray, *, max_steps: int = 6):
+            raw_arr = np.asarray(raw_sensory, dtype=np.float32).ravel()
+            if float(np.linalg.norm(raw_arr)) <= 1e-6:
+                feat_d = np.zeros(self.cortex.dim, dtype=np.float32)
+            elif raw_arr.size == self.cortex.dim:
+                feat_d = raw_arr
+            else:
+                feat_d = project_16k_to_d(raw_arr, dim=self.cortex.dim)
+
+            prev_slow = self._cortical_slow.copy() if self._cortical_slow is not None else None
+            if float(np.linalg.norm(feat_d)) <= 1e-6:
+                # Unforced perturbation relaxation: evaluate neuromod on fast track without injecting drive
+                probe_vec = self._cortical_fast if self._cortical_fast is not None else feat_d
+                bg_res = self.bg_gate.step(probe_vec, h_prev=prev_slow, risk_level=risk_score)
+                eff_g: float | None = 0.0 if bg_res.neuromod.gate_action is GateAction.ABORT else None
+                rec_out = self.cortex.think_recurrent(
+                    feat_d,
+                    initial_state=self._cortical_fast,
+                    max_steps=1,
+                    g_gate=eff_g,
+                    slow_state=prev_slow,
+                    distractor_spike=distractor_spike,
+                )
+            else:
+                bg_res = self.bg_gate.step(feat_d, h_prev=prev_slow, risk_level=risk_score)
+                if bg_res.neuromod.gate_action is GateAction.ABORT or distractor_spike:
+                    eff_gate_val = 0.0
+                else:
+                    eff_gate_val = bg_res.winner_gate
+                    if bg_res.neuromod.relax_slow_lock:
+                        eff_gate_val = max(eff_gate_val, 0.28)
+                    elif human_called or self.pending_goals:
+                        eff_gate_val = max(eff_gate_val, 0.35)
+                drive_vec = bg_res.steered_state if bg_res.steered_state is not None else feat_d
+                rec_out = self.cortex.think_recurrent(
+                    drive_vec,
+                    initial_state=self._cortical_fast,
+                    max_steps=max_steps,
+                    g_gate=eff_gate_val,
+                    slow_state=prev_slow,
+                    steerer=self.gauss_kernel.steerer,
+                    gate_action=int(bg_res.neuromod.gate_action),
+                    distractor_spike=distractor_spike,
+                )
+
+            self._cortical_fast = rec_out.fast_state if rec_out.fast_state is not None else rec_out.state
+            self._cortical_slow = rec_out.slow_state if rec_out.slow_state is not None else rec_out.state
+            self._cortical_state = self._cortical_slow
+            if prev_slow is not None and self._cortical_slow is not None:
+                c_delta = float(np.linalg.norm(self._cortical_slow - prev_slow))
+            elif self._cortical_fast is not None:
+                c_delta = float(np.linalg.norm(self._cortical_fast))
+            else:
+                c_delta = 0.0
+            return rec_out, bg_res, feat_d, c_delta
+
         next_mode = self.mode_controller.step(
             human_called=human_called,
             has_pending_goals=bool(self.pending_goals),
             force_sleep=force_sleep,
             working_load=working_load,
             consolidation_debt=consolidation_debt,
+            lc_suggest_dmn=self.bg_gate.suggest_dmn_shift,
         )
         self.mode = next_mode
         self.idle_ticks = self.mode_controller.idle_ticks
@@ -1727,9 +1904,12 @@ class LifeDaemon:
             # SYNTHETIC SLEEP: offline memory consolidation + DreamCoder Abstraction Sleep + Platt calibration
             from_sleep = True
             self.sleep_cycles += 1
-            sensory = self.quantizer.project_text_16k(f"synthetic sleep cycle {self.sleep_cycles} anchors {len(self.dag)}")
-            rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
-            self._cortical_state = rec.state
+            sensory = (
+                sensory_override
+                if sensory_override is not None
+                else self.quantizer.project_text_16k(f"synthetic sleep cycle {self.sleep_cycles} anchors {len(self.dag)}")
+            )
+            rec, bg_res, _feat_d, cortical_delta = _run_gated_cortex(sensory, max_steps=6)
             sleep_rep = self.abstractions.run_abstraction_sleep()
             if self.calibrator.report(calibrated=False).count >= 2:
                 self.calibrator.fit_temperature()
@@ -1794,9 +1974,8 @@ class LifeDaemon:
         elif next_mode is CognitiveMode.TASK_POSITIVE:
             # TASK-POSITIVE: active external goal execution or human reply/summon
             if human_called:
-                sensory = self.quantizer.project_text_16k(human_input)
-                rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
-                self._cortical_state = rec.state
+                sensory = sensory_override if sensory_override is not None else self.quantizer.project_text_16k(human_input)
+                rec, bg_res, _feat_d, cortical_delta = _run_gated_cortex(sensory, max_steps=6)
                 # Single unverified user utterance enters at low initial confidence (4/15), elevating on corroboration/verification
                 new_anchor_id, _ = self._record_anchor(
                     human_input,
@@ -1808,10 +1987,9 @@ class LifeDaemon:
                 provenance = "实时双向对话"
             elif self.pending_goals:
                 goal = self.pending_goals.pop(0)
-                sensory = self.quantizer.project_text_16k(goal.description)
-                rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=6)
-                self._cortical_state = rec.state
                 risk_score = goal.risk_score
+                sensory = sensory_override if sensory_override is not None else self.quantizer.project_text_16k(goal.description)
+                rec, bg_res, _feat_d, cortical_delta = _run_gated_cortex(sensory, max_steps=6)
                 verified_milestone = goal.verified
                 goal_fork_pending = bool(goal.fork_question.strip())
                 new_anchor_id, _ = self._record_anchor(
@@ -1832,14 +2010,20 @@ class LifeDaemon:
                     provenance = f"已验证里程碑 · {goal.goal_id}"
             else:
                 # Hysteresis-held TASK_POSITIVE under sustained working_load inside deadband
-                sensory = self.quantizer.project_text_16k(f"task-hold:{self.cfg.node_id}:{self.cycle_count}")
-                rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=4)
-                self._cortical_state = rec.state
+                sensory = (
+                    sensory_override
+                    if sensory_override is not None
+                    else self.quantizer.project_text_16k(f"task-hold:{self.cfg.node_id}:{self.cycle_count}")
+                )
+                rec, bg_res, _feat_d, cortical_delta = _run_gated_cortex(sensory, max_steps=4)
         else:
             # DEFAULT MODE NETWORK (DMN): silent introspection; bounded autonomous discovery when seeded
-            sensory = self.quantizer.project_text_16k(f"dmn-introspect:{self.cfg.node_id}:{self.cycle_count}")
-            rec = self.cortex.think_recurrent(sensory, initial_state=self._cortical_state, max_steps=4)
-            self._cortical_state = rec.state
+            sensory = (
+                sensory_override
+                if sensory_override is not None
+                else self.quantizer.project_text_16k(f"dmn-introspect:{self.cfg.node_id}:{self.cycle_count}")
+            )
+            rec, bg_res, _feat_d, cortical_delta = _run_gated_cortex(sensory, max_steps=4)
             if self.cfg.enable_autonomous_discovery and (
                 self.discovery_engine.pending_seeds or self.cfg.discovery_mine_when_no_seed
             ):
@@ -1880,7 +2064,97 @@ class LifeDaemon:
                 verified_discovery = True
                 eff_surprise = max(eff_surprise, primary_disc.surprise_score)
 
-        meta: dict[str, object] = {"cycle": self.cycle_count, "mode": self.mode.value}
+        # GWT Concurrent 3-Source Competition & Broadcast Fan-Out:
+        #   (i) sensory + _cortical_state delta, (ii) Hippocampus.recall, (iii) ResearchStation EXTERNAL_WEB claims
+        state_vec = self._cortical_slow if self._cortical_slow is not None else np.zeros(self.cortex.dim, dtype=np.float32)
+        cortical_digest = hashlib.sha256(state_vec.tobytes()).hexdigest()[:16]
+        hlc_raw = self.clock.tick()
+        hlc_int = int.from_bytes(hlc_raw, "big")
+
+        gwt_candidates: list[BroadcastCandidate | dict[str, object]] = [
+            BroadcastCandidate(
+                candidate_id=f"sensory:{self.cycle_count}",
+                content=human_input.strip() or f"cortical:{self.mode.value}:{cortical_digest[:8]}",
+                origin=EpistemicOrigin.LOCAL_VERIFIED,
+                source="sensory",
+                feature_vec=state_vec,
+                salience=min(1.0, 0.45 + 0.55 * max(eff_surprise, min(1.0, cortical_delta))),
+                risk=risk_score,
+                slot_idx=0,
+            )
+        ]
+
+        # (ii) Hippocampus.recall stream
+        hippo_recalls = self.hippocampus.recall(
+            state_vec[None, :],
+            sharpness=4.0,
+            trust=0.65,
+            texts=[human_input] if human_called else None,
+        )
+        if hippo_recalls and hippo_recalls[0].similarity > 0.05:
+            top_rec = hippo_recalls[0]
+            h_label = top_rec.concrete[0].anchor.verbatim if top_rec.concrete else f"hippo_sim:{top_rec.similarity:.3f}"
+            gwt_candidates.append(
+                BroadcastCandidate(
+                    candidate_id=f"hippo:{self.cycle_count}",
+                    content=h_label[:120],
+                    origin=EpistemicOrigin.LOCAL_VERIFIED,
+                    source="hippocampus",
+                    feature_vec=state_vec,
+                    salience=max(0.0, min(1.0, float(top_rec.similarity))),
+                    risk=0.0,
+                    slot_idx=1,
+                )
+            )
+
+        # (iii) ResearchStation external claims stream (strictly tagged EXTERNAL_WEB)
+        for c_idx, ext_claim in enumerate(self.research_station.recent_external_claims(limit=2)):
+            gwt_candidates.append(
+                BroadcastCandidate(
+                    candidate_id=str(ext_claim.get("claim_id", f"ext:{self.cycle_count}:{c_idx}")),
+                    content=str(ext_claim.get("text", ""))[:120],
+                    origin=EpistemicOrigin.EXTERNAL_WEB,
+                    source="research_station",
+                    feature_vec=ext_claim.get("feature_vec"),
+                    salience=float(ext_claim.get("salience", 0.45)),
+                    risk=0.25 if ext_claim.get("action") == GateAction.STEER else 0.05,
+                    slot_idx=2 + c_idx,
+                )
+            )
+
+        if extra_candidates:
+            gwt_candidates.extend(extra_candidates)
+
+        broadcast_ev = self.working_memory.compete_and_broadcast(
+            gwt_candidates,
+            bg_gate=self.bg_gate,
+            cusum_u=bg_res.neuromod.cusum_u,
+            hlc_ts=hlc_int,
+            cortical_digest=cortical_digest,
+            cortical_delta_norm=cortical_delta,
+        )
+        self.last_broadcast = broadcast_ev
+
+        # HOT/AST: map unbounded prior_score via MetacognitiveCalibrator.predict_proba + evaluate AbstentionGate
+        eff_prior = float(prior_score) if prior_score is not None else (3.6 - 4.0 * risk_score)
+        confidence_01 = self.calibrator.predict_proba(eff_prior)
+        abstention = self.abstention_gate.evaluate(
+            confidence_01=confidence_01,
+            conflict=broadcast_ev.conflict,
+            gate_action=bg_res.neuromod.gate_action,
+        )
+        self.last_abstention = abstention
+        if abstention.abstain and self.mode is CognitiveMode.TASK_POSITIVE and not human_called:
+            self.mode = self.mode_controller.step(abstain_to_dmn=True)
+
+        meta: dict[str, object] = {
+            "cycle": self.cycle_count,
+            "mode": self.mode.value,
+            "broadcast_winner": broadcast_ev.winner,
+            "g_gate": round(float(rec.effective_gate), 4),
+            "cusum_u": round(float(bg_res.neuromod.cusum_u), 4),
+            "abstained": abstention.abstain,
+        }
         if sleep_rep is not None and sleep_rep.new_primitives:
             meta["new_primitives"] = [p.prim_id for p in sleep_rep.new_primitives]
             meta["mdl_before"] = sleep_rep.mdl_before
@@ -1920,7 +2194,11 @@ class LifeDaemon:
             self._append_proactive_log(event)
 
         cal_rep = self.calibrator.report(calibrated=True)
-        live_conf = cal_rep.mean_confidence if cal_rep.count > 0 else 0.5
+        live_conf = cal_rep.mean_confidence if cal_rep.count > 0 else confidence_01
+        self.quarantine_count = max(
+            self.quarantine_count,
+            self.research_station.quarantine_count + self.reasoner.verifier.quarantine_count,
+        )
         s_env_z = self.mode_controller.env_stats.update_and_zscore(eff_surprise)
         s_mem_z = self.mode_controller.mem_stats.update_and_zscore(
             float(len(sleep_rep.new_primitives)) if sleep_rep is not None else (0.5 if new_anchor_id else 0.0)
@@ -1940,12 +2218,16 @@ class LifeDaemon:
             active_goals=len(self.pending_goals),
             cycle_epoch=self.cycle_count,
             state_digest_8b=root_8b,
+            ece=cal_rep.ece,
+            quarantine_count=self.quarantine_count,
         )
+        # Update Tonic DA slow EMA from live SelfStateVectorV1 (ece_q16, quarantine_count, risk)
+        self.bg_gate.update_tonic_da(self_state=self_state, risk_level=risk_score)
 
         pulse = StatePulse(
             node_id=self.cfg.node_id,
             mode=self.mode,
-            hlc_6b=self.clock.tick(),
+            hlc_6b=hlc_raw,
             merkle_root_8b=root_8b,
             cycle_count=self.cycle_count,
             active_neurons=self.cortex.peer.top_k,
@@ -1974,6 +2256,11 @@ class LifeDaemon:
             sleep_abstraction=sleep_rep,
             discovery_report=disc_rep,
             research_report=res_rep,
+            broadcast=broadcast_ev,
+            abstention=abstention,
+            g_gate=round(float(rec.effective_gate), 6),
+            cusum_u=round(float(bg_res.neuromod.cusum_u), 6),
+            rho_da=round(float(self.bg_gate.rho_da), 6),
         )
 
     def merge_remote_slab(

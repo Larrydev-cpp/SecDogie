@@ -781,6 +781,11 @@ class RecurrentCorticalResult:
     mean_firing_fraction: float
     elapsed_ms: float
     trace: tuple[RecurrentStepTrace, ...]
+    fast_state: np.ndarray | None = None
+    slow_state: np.ndarray | None = None
+    effective_gate: float = 1.0
+    gate_action: int = 0
+    spectral_radius: float = 0.0
 
 
 class RecurrentPeerCortex:
@@ -789,7 +794,9 @@ class RecurrentPeerCortex:
     Implements Stage 2's core insight: circuit complexity and cross-timestep recurrent
     convergence beat brute-force single-pass width on consumer hardware. Each micro-cycle
     activates only Top-k (~0.001%–2%) ternary micro-experts via Product Key O(sqrt(N))
-    routing, blends feedback with the sensory drive, and settles into a stable attractor.
+    routing, splits fast vs. slow cortical tracks driven by the thalamic ``g_gate``,
+    applies spectral-radius damping (< 1.0) for smooth unforced relaxation, and enforces
+    Gauss-Gate ``STEER`` / ``ABORT`` boundaries.
     """
 
     def __init__(
@@ -801,11 +808,15 @@ class RecurrentPeerCortex:
         world_model_ver: int = 1,
         seed: int = 202604,
         store: PowerInferExpertStore | None = None,
+        max_spectral_radius: float = 0.78,
+        unforced_damping: float = 0.80,
     ) -> None:
         if key_count * key_count < 1024:
             raise ValueError("key_count^2 must be >= 1024 micro-experts")
         self.dim = int(dim)
         self.world_model_ver = int(world_model_ver)
+        self.max_spectral_radius = max(0.1, min(0.98, float(max_spectral_radius)))
+        self.unforced_damping = max(0.1, min(0.95, float(unforced_damping)))
         self.peer = PeerTernaryLayer(
             in_dim=self.dim,
             out_dim=self.dim,
@@ -821,13 +832,30 @@ class RecurrentPeerCortex:
         # Keep lateral connectivity ~15% sparse for biological stability
         mask = rng.random((self.dim, self.dim)) < 0.15
         self._w_rec = np.where(mask, self._w_rec, np.int8(0))
+        # Spectral-radius damping (< 1.0) so unforced perturbations decay smoothly within 20 ticks
+        eff_lat = self._w_rec.astype(np.float32) * (self._rec_scale / max(1.0, float(np.sqrt(self.dim))))
+        sv_max = float(np.linalg.norm(eff_lat, 2))
+        if sv_max > self.max_spectral_radius and sv_max > 1e-8:
+            self._rec_scale *= self.max_spectral_radius / sv_max
+            sv_max = self.max_spectral_radius
+        self.spectral_radius: float = float(sv_max)
+        self._cortical_fast: np.ndarray | None = None
+        self._cortical_slow: np.ndarray | None = None
 
     @property
     def total_experts(self) -> int:
         return self.peer.total_experts
 
+    @property
+    def cortical_fast(self) -> np.ndarray | None:
+        return self._cortical_fast
+
+    @property
+    def cortical_slow(self) -> np.ndarray | None:
+        return self._cortical_slow
+
     def _lateral_feedback(self, h: np.ndarray) -> np.ndarray:
-        """Multiplication-free sparse lateral recurrent projection."""
+        """Multiplication-free sparse lateral recurrent projection (spectral radius < 1.0)."""
         pos = (self._w_rec == 1).astype(np.float32) @ h
         neg = (self._w_rec == -1).astype(np.float32) @ h
         return (pos - neg) * (self._rec_scale / max(1.0, np.sqrt(self.dim)))
@@ -836,6 +864,14 @@ class RecurrentPeerCortex:
     def _normalize(vec: np.ndarray) -> np.ndarray:
         n = float(np.linalg.norm(vec))
         return (vec / n).astype(np.float32) if n > 1e-6 else np.zeros_like(vec, dtype=np.float32)
+
+    def _fit_vec(self, vec: np.ndarray | None) -> np.ndarray:
+        if vec is None:
+            return np.zeros(self.dim, dtype=np.float32)
+        arr = np.asarray(vec, dtype=np.float32).ravel()[: self.dim]
+        if arr.size < self.dim:
+            arr = np.pad(arr, (0, self.dim - arr.size))
+        return arr
 
     def think_recurrent(
         self,
@@ -846,25 +882,107 @@ class RecurrentPeerCortex:
         tol: float = 0.02,
         alpha: float = 0.62,
         sensory_gain: float = 0.28,
+        g_gate: float | None = None,
+        slow_state: np.ndarray | None = None,
+        gauss_kernel=None,
+        steerer=None,
+        gate_action: int | None = None,
+        distractor_spike: bool = False,
+        unforced_damping: float | None = None,
     ) -> RecurrentCorticalResult:
-        """Run iterative recurrent cortical settling with early stop upon attractor convergence."""
-        t0 = time.perf_counter()
-        x = self._normalize(np.asarray(sensory_input, dtype=np.float32).ravel()[: self.dim])
-        if x.size < self.dim:
-            x = np.pad(x, (0, self.dim - x.size))
-        h = self._normalize(initial_state) if initial_state is not None else x.copy()
+        """Run iterative recurrent cortical settling with dual fast/slow gated tracks & spectral damping."""
+        from .gauss_gate_core import GateAction
 
+        t0 = time.perf_counter()
+        raw_x = self._fit_vec(sensory_input)
+        raw_norm = float(np.linalg.norm(raw_x))
+        dual_track_mode = (
+            g_gate is not None
+            or slow_state is not None
+            or gauss_kernel is not None
+            or steerer is not None
+            or gate_action is not None
+            or distractor_spike
+        )
+
+        prev_slow = (
+            self._fit_vec(slow_state)
+            if slow_state is not None
+            else (self._cortical_slow.copy() if self._cortical_slow is not None else None)
+        )
         traces: list[RecurrentStepTrace] = []
         converged = False
-        delta = 1.0
+        delta = 0.0
         steps = max(1, int(max_steps))
 
+        # Regime A: Unforced relaxation after perturbation impulse (no unit re-normalization -> settles smoothly)
+        if raw_norm <= 1e-6:
+            damp = self.unforced_damping if unforced_damping is None else max(0.1, min(0.95, float(unforced_damping)))
+            if initial_state is not None:
+                h = self._fit_vec(initial_state)
+            elif self._cortical_fast is not None:
+                h = self._cortical_fast.copy()
+            else:
+                h = np.zeros(self.dim, dtype=np.float32)
+
+            for step in range(steps):
+                lateral = self._lateral_feedback(h)
+                h_next = (damp * (0.65 * h + 0.35 * lateral)).astype(np.float32)
+                delta = float(np.linalg.norm(h_next - h))
+                traces.append(
+                    RecurrentStepTrace(
+                        step=step,
+                        routed_experts=(),
+                        state_delta=round(delta, 6),
+                        firing_fraction=0.0,
+                    )
+                )
+                h = h_next
+                if step >= 1 and delta < tol:
+                    converged = True
+                    break
+
+            eff_g = 0.0 if distractor_spike else (max(0.0, min(1.0, float(g_gate))) if g_gate is not None else (1.0 - damp))
+            if prev_slow is not None:
+                if g_gate is not None:
+                    h_slow = ((1.0 - eff_g) * prev_slow + eff_g * h).astype(np.float32)
+                else:
+                    h_slow = (damp * prev_slow + (1.0 - damp) * h).astype(np.float32)
+            else:
+                h_slow = h.copy()
+            self._cortical_fast = h.copy()
+            self._cortical_slow = h_slow.copy()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return RecurrentCorticalResult(
+                state=h_slow if dual_track_mode else h,
+                steps_taken=len(traces),
+                converged=converged,
+                final_delta=round(delta, 6),
+                mean_firing_fraction=0.0,
+                elapsed_ms=round(elapsed_ms, 3),
+                trace=tuple(traces),
+                fast_state=h,
+                slow_state=h_slow,
+                effective_gate=float(eff_g),
+                gate_action=int(GateAction.PASS),
+                spectral_radius=self.spectral_radius,
+            )
+
+        # Regime B: Driven recurrent cortical settling on fast track + thalamic g_gate slow-track integration
+        x = self._normalize(raw_x)
+        if initial_state is not None:
+            h = self._normalize(self._fit_vec(initial_state))
+        elif self._cortical_fast is not None and float(np.linalg.norm(self._cortical_fast)) > 1e-6:
+            h = self._normalize(self._cortical_fast)
+        else:
+            h = x.copy()
+
+        drive_gain = max(float(sensory_gain), 0.35)
         for step in range(steps):
-            # Combine recurrent state + sensory input for Product Key query
             query = self._normalize((1.0 - sensory_gain) * h + sensory_gain * x)
             peer_out, route = self.peer.forward(query)
             lateral = self._lateral_feedback(h)
-            proposal = self._normalize(peer_out + 0.35 * lateral + sensory_gain * x)
+            proposal = self._normalize(0.45 * peer_out + 0.25 * lateral + drive_gain * x)
             h_next = self._normalize(alpha * h + (1.0 - alpha) * proposal)
             delta = float(np.linalg.norm(h_next - h))
             firing_frac = len(route.expert_ids) / float(self.total_experts)
@@ -881,16 +999,57 @@ class RecurrentPeerCortex:
                 converged = True
                 break
 
+        x_hat = h
+        eff_action = GateAction(int(gate_action)) if gate_action is not None else GateAction.PASS
+        isolated_spike = bool(distractor_spike)
+
+        if gauss_kernel is not None:
+            gg_out = gauss_kernel.step(x_hat, h_prev=prev_slow)
+            eff_action = gg_out.action
+            if eff_action is GateAction.STEER:
+                x_hat = gg_out.h_out.astype(np.float32)
+            elif (
+                eff_action is GateAction.PASS
+                and prev_slow is not None
+                and gg_out.scores.z_mahal > gauss_kernel.cusum.k_slack
+                and gg_out.cusum.stat < gauss_kernel.cusum.h_steer
+            ):
+                # Isolated single-step distractor spike filtered by CUSUM k_slack -> protect slow track
+                isolated_spike = True
+        elif eff_action is GateAction.STEER and steerer is not None:
+            x_hat = steerer.steer(x_hat).h_steered.astype(np.float32)
+
+        if eff_action is GateAction.ABORT or isolated_spike:
+            eff_gate = 0.0
+        elif g_gate is not None:
+            eff_gate = max(0.0, min(1.0, float(g_gate)))
+        else:
+            eff_gate = 0.35
+
+        if prev_slow is None:
+            h_slow = np.zeros(self.dim, dtype=np.float32) if eff_action is GateAction.ABORT else x_hat.copy()
+        else:
+            h_slow = ((1.0 - eff_gate) * prev_slow + eff_gate * x_hat).astype(np.float32)
+
+        self._cortical_fast = x_hat.copy()
+        self._cortical_slow = h_slow.copy()
+
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         mean_fire = sum(t.firing_fraction for t in traces) / max(1, len(traces))
+        out_state = h_slow if dual_track_mode else x_hat
         return RecurrentCorticalResult(
-            state=h,
+            state=out_state,
             steps_taken=len(traces),
             converged=converged,
             final_delta=round(delta, 6),
             mean_firing_fraction=mean_fire,
             elapsed_ms=round(elapsed_ms, 3),
             trace=tuple(traces),
+            fast_state=x_hat,
+            slow_state=h_slow,
+            effective_gate=float(eff_gate),
+            gate_action=int(eff_action),
+            spectral_radius=self.spectral_radius,
         )
 
 

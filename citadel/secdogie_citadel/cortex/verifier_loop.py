@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .hippocampal_anchor import crc16_ccitt
 
 try:
@@ -174,9 +176,10 @@ def prior_score_to_confidence(
 class OnlineConfidenceCalibrator:
     """Standalone Platt/temperature-scaling calibrator matching ``MetacognitiveCalibrator`` API."""
 
-    def __init__(self, *, num_bins: int = 10, temperature: float = 1.0) -> None:
+    def __init__(self, *, num_bins: int = 10, temperature: float = 1.0, platt_bias: float = 0.0) -> None:
         self.num_bins = max(2, int(num_bins))
         self.temperature = max(0.1, float(temperature))
+        self.platt_bias = float(platt_bias)
         self._records: list[tuple[float, int]] = []
 
     def record(self, confidence: float, correct: bool) -> None:
@@ -184,16 +187,27 @@ class OnlineConfidenceCalibrator:
         self._records.append((p, 1 if correct else 0))
 
     @staticmethod
-    def _apply_temp(p: float, temp: float) -> float:
+    def _apply_temp(p: float, temp: float, bias: float = 0.0) -> float:
         clipped = max(1e-6, min(1.0 - 1e-6, float(p)))
         logit = math.log(clipped / (1.0 - clipped))
-        scaled = max(-30.0, min(30.0, logit / max(0.05, float(temp))))
+        scaled = max(-30.0, min(30.0, (logit + float(bias)) / max(0.05, float(temp))))
         return 1.0 / (1.0 + math.exp(-scaled))
 
     def calibrate_confidence(self, raw_confidence: float) -> float:
-        return self._apply_temp(raw_confidence, self.temperature)
+        return self._apply_temp(raw_confidence, self.temperature, self.platt_bias)
 
-    def fit_temperature(self, *, candidates: Sequence[float] | None = None) -> float:
+    def predict_proba(
+        self,
+        prior_score: float,
+        *,
+        scale: float = 0.5,
+        bias: float = -1.5,
+        calibrated: bool = True,
+    ) -> float:
+        raw_p = prior_score_to_confidence(prior_score, scale=scale, bias=bias)
+        return self.calibrate_confidence(raw_p) if calibrated else raw_p
+
+    def fit_temperature(self, *, candidates: Sequence[float] | None = None, fit_bias: bool = False) -> float:
         if not self._records:
             return self.temperature
         grid = (
@@ -201,19 +215,48 @@ class OnlineConfidenceCalibrator:
             if candidates is not None
             else [round(0.25 + 0.1 * i, 2) for i in range(48)]
         )
+        bias_grid = [round(-2.5 + 0.25 * i, 2) for i in range(21)] if fit_bias else [self.platt_bias]
         best_t = self.temperature
+        best_b = self.platt_bias
         best_loss = float("inf")
         for t in grid:
-            nll = 0.0
-            for p, y in self._records:
-                q = max(1e-6, min(1.0 - 1e-6, self._apply_temp(p, t)))
-                nll += -(y * math.log(q) + (1 - y) * math.log(1.0 - q))
-            nll /= float(len(self._records))
-            if nll < best_loss:
-                best_loss = nll
-                best_t = float(t)
+            for b in bias_grid:
+                nll = 0.0
+                for p, y in self._records:
+                    q = max(1e-6, min(1.0 - 1e-6, self._apply_temp(p, t, b)))
+                    nll += -(y * math.log(q) + (1 - y) * math.log(1.0 - q))
+                nll /= float(len(self._records))
+                if nll < best_loss:
+                    best_loss = nll
+                    best_t = float(t)
+                    best_b = float(b)
         self.temperature = best_t
+        if fit_bias:
+            self.platt_bias = best_b
         return self.temperature
+
+    @staticmethod
+    def _compute_aurc(probs: Sequence[float], labels: Sequence[int]) -> float:
+        n = len(probs)
+        if n == 0:
+            return 0.0
+        order = sorted(range(n), key=lambda i: probs[i], reverse=True)
+        cum_err = 0
+        area = 0.0
+        for rank, idx in enumerate(order, start=1):
+            if int(labels[idx]) == 0:
+                cum_err += 1
+            area += (float(cum_err) / float(rank)) / float(n)
+        return float(area)
+
+    def aurc(self, *, calibrated: bool = True) -> float:
+        if not self._records:
+            return 0.0
+        temp = self.temperature if calibrated else 1.0
+        bias = self.platt_bias if calibrated else 0.0
+        probs = [self._apply_temp(p, temp, bias) for p, _ in self._records]
+        labels = [y for _, y in self._records]
+        return round(self._compute_aurc(probs, labels), 6)
 
     def report(self, *, calibrated: bool = True) -> dict[str, Any]:
         n = len(self._records)
@@ -225,12 +268,15 @@ class OnlineConfidenceCalibrator:
                 "mean_confidence": 0.0,
                 "empirical_accuracy": 0.0,
                 "temperature": round(self.temperature, 4),
+                "aurc": 0.0,
                 "bins": (),
             }
         temp = self.temperature if calibrated else 1.0
-        probs = [self._apply_temp(p, temp) for p, _ in self._records]
+        bias = self.platt_bias if calibrated else 0.0
+        probs = [self._apply_temp(p, temp, bias) for p, _ in self._records]
         labels = [y for _, y in self._records]
         brier = sum((q - y) ** 2 for q, y in zip(probs, labels, strict=True)) / float(n)
+        aurc_val = self._compute_aurc(probs, labels)
         buckets: list[list[tuple[float, int]]] = [[] for _ in range(self.num_bins)]
         for q, y in zip(probs, labels, strict=True):
             buckets[min(self.num_bins - 1, int(q * self.num_bins))].append((q, y))
@@ -258,6 +304,7 @@ class OnlineConfidenceCalibrator:
             "mean_confidence": round(sum(probs) / float(n), 6),
             "empirical_accuracy": round(sum(labels) / float(n), 6),
             "temperature": round(temp, 4),
+            "aurc": round(aurc_val, 6),
             "bins": tuple(bin_rows),
         }
 
@@ -2415,12 +2462,64 @@ class SymbolicVerifierLoop:
         *,
         limits: SandboxLimits | None = None,
         calibrator: Any = None,
+        poison_manifold: Any = None,
+        poison_cusum: Any = None,
     ) -> None:
+        from .gauss_gate_core import LowRankGaussianManifold, StreamingCUSUMDetector
+
         self.limits = limits or SandboxLimits()
         self._lock = threading.Lock()
         self.witness_cases: list[dict[str, Any]] = []
         self._witness_seen: set[str] = set()
         self.calibrator: Any = calibrator if calibrator is not None else _default_calibrator()
+        self.poison_manifold = (
+            poison_manifold if poison_manifold is not None else LowRankGaussianManifold.default_unit_ball(dim=64)
+        )
+        self.poison_cusum = (
+            poison_cusum
+            if poison_cusum is not None
+            else StreamingCUSUMDetector(k_slack=1.5, h_steer=4.0, h_abort=8.0, max_rising_steer_steps=3)
+        )
+        self._last_claim_vec: np.ndarray | None = None
+        self.quarantine_count: int = 0
+
+    def screen_external_claim(
+        self,
+        claim_vec: np.ndarray | Sequence[float],
+        *,
+        single_step_sigma_limit: float = 4.0,
+    ) -> dict[str, Any]:
+        """Screen external claims for both single-step > 4σ outliers AND slow-burn sub-4σ CUSUM drift."""
+        from .gauss_gate_core import GateAction
+        from .provenance import EpistemicOrigin
+
+        with self._lock:
+            scores = self.poison_manifold.score(claim_vec, self._last_claim_vec)
+            dec = self.poison_cusum.update(scores)
+            single_step_tripped = bool(
+                scores.is_nonfinite
+                or scores.z_mahal > float(single_step_sigma_limit)
+                or scores.z_dir > float(single_step_sigma_limit)
+            )
+            quarantined = bool(dec.action is GateAction.ABORT or single_step_tripped)
+            if not scores.is_nonfinite and not quarantined:
+                self._last_claim_vec = np.asarray(claim_vec, dtype=np.float64).ravel()[: self.poison_manifold.dim].copy()
+            if quarantined:
+                self.quarantine_count += 1
+            origin = EpistemicOrigin.QUARANTINED if quarantined else EpistemicOrigin.EXTERNAL_WEB
+            return {
+                "origin": origin,
+                "quarantined": quarantined,
+                "action": dec.action,
+                "cusum_stat": float(dec.stat),
+                "residual": float(dec.residual),
+                "z_mahal": float(scores.z_mahal),
+                "z_dir": float(scores.z_dir),
+                "z_vel": float(scores.z_vel),
+                "single_step_tripped": single_step_tripped,
+                "reason": "single_step_sigma_exceeded" if (single_step_tripped and dec.action is not GateAction.ABORT) else dec.reason,
+                "quarantine_count": int(self.quarantine_count),
+            }
 
     def _record_calibration(
         self,
@@ -2434,7 +2533,10 @@ class SymbolicVerifierLoop:
         if confidence is not None:
             raw_conf = max(1e-6, min(1.0 - 1e-6, float(confidence)))
         elif prior_score is not None:
-            raw_conf = prior_score_to_confidence(prior_score)
+            if hasattr(self.calibrator, "predict_proba"):
+                raw_conf = float(self.calibrator.predict_proba(prior_score, calibrated=False))
+            else:
+                raw_conf = prior_score_to_confidence(prior_score)
         else:
             return None
         with self._lock:
@@ -2446,10 +2548,13 @@ class SymbolicVerifierLoop:
         with self._lock:
             return self.calibrator.report(calibrated=calibrated)
 
-    def fit_calibration(self) -> float:
+    def fit_calibration(self, *, fit_bias: bool = False) -> float:
         """Fit scalar Platt temperature on accumulated verification outcomes."""
         with self._lock:
-            return float(self.calibrator.fit_temperature())
+            try:
+                return float(self.calibrator.fit_temperature(fit_bias=fit_bias))
+            except TypeError:
+                return float(self.calibrator.fit_temperature())
 
     def reset_witnesses(self) -> None:
         with self._lock:
