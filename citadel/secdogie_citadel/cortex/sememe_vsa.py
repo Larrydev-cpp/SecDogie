@@ -22,11 +22,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import struct
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -987,6 +988,335 @@ class MeaningStore:
         return store
 
 
+# ---------------------------------------------------------------------------
+# 16,384-D Vector Symbolic Architecture (VSA) Native C11 SIMD Primitives
+# ---------------------------------------------------------------------------
+
+VSA_DIM_16K: int = 16384
+
+if np is not None:
+    import ctypes as _ctypes
+
+    from .gauss_gate_core import (
+        get_native_simd_lib as _get_native_simd_lib,
+    )
+    from .gauss_gate_core import (
+        is_native_simd_available,
+    )
+
+    _VSA_SIMD_LIB = _get_native_simd_lib()
+    _VSA_BIND_C = _VSA_SIMD_LIB.sd_vsa_bind_f32 if _VSA_SIMD_LIB is not None else None
+    _VSA_BUNDLE2_C = _VSA_SIMD_LIB.sd_vsa_bundle_normalize_2_f32 if _VSA_SIMD_LIB is not None else None
+    _VSA_BUNDLE_C = _VSA_SIMD_LIB.sd_vsa_bundle_normalize_f32 if _VSA_SIMD_LIB is not None else None
+    _VSA_PERMUTE_C = _VSA_SIMD_LIB.sd_vsa_permute_f32 if _VSA_SIMD_LIB is not None else None
+    _VSA_COSINE_BATCH_C = _VSA_SIMD_LIB.sd_vsa_cosine_batch_f32 if _VSA_SIMD_LIB is not None else None
+
+    _VSA_NDARRAY = np.ndarray
+    _VSA_F32_DTYPE = np.dtype(np.float32)
+    _VSA_F32_STRIDE = (4,)
+    _VSA_C_CHAR = _ctypes.c_char
+    _VSA_BYREF = _ctypes.byref
+
+    def _vsa_c_ptr(arr: np.ndarray) -> object:
+        try:
+            return _VSA_BYREF(_VSA_C_CHAR.from_buffer(arr))
+        except TypeError:
+            return arr.ctypes.data
+
+    def _vsa_as_1d_f32(vec: np.ndarray | Sequence[float]) -> np.ndarray:
+        if type(vec) is _VSA_NDARRAY and vec.ndim == 1 and vec.strides == _VSA_F32_STRIDE and vec.dtype == _VSA_F32_DTYPE:
+            return vec
+        return np.ascontiguousarray(vec, dtype=np.float32).ravel()
+
+    def _vsa_check_out(out: np.ndarray | None, dim: int) -> np.ndarray:
+        if out is None:
+            return np.empty(dim, dtype=np.float32)
+        if (
+            type(out) is _VSA_NDARRAY
+            and out.ndim == 1
+            and out.size == dim
+            and out.strides == _VSA_F32_STRIDE
+            and out.dtype == _VSA_F32_DTYPE
+        ):
+            return out
+        raise ValueError(f"out must be a C-contiguous 1D float32 array of length {dim}")
+
+else:  # pragma: no cover
+
+    def is_native_simd_available() -> bool:
+        return False
+
+
+def vsa_bind(
+    a: np.ndarray | Sequence[float],
+    b: np.ndarray | Sequence[float],
+    *,
+    out: np.ndarray | None = None,
+    use_simd: bool | None = None,
+) -> np.ndarray:
+    """Elementwise VSA binding ``a * b`` on float32 hypervectors (optimized for 16,384-D AVX2/NEON)."""
+    if np is None:  # pragma: no cover
+        raise RuntimeError("numpy is required for 16,384-D float32 VSA primitives")
+
+    if (
+        type(a) is _VSA_NDARRAY
+        and type(b) is _VSA_NDARRAY
+        and a.strides == _VSA_F32_STRIDE
+        and b.strides == _VSA_F32_STRIDE
+        and a.dtype == _VSA_F32_DTYPE
+        and b.dtype == _VSA_F32_DTYPE
+    ):
+        dim = a.size
+        if b.size != dim:
+            raise ValueError(f"vsa_bind dimension mismatch: {dim} vs {b.size}")
+        if out is None:
+            out_arr = np.empty(dim, dtype=np.float32)
+        elif (
+            type(out) is _VSA_NDARRAY
+            and out.size == dim
+            and out.strides == _VSA_F32_STRIDE
+            and out.dtype == _VSA_F32_DTYPE
+        ):
+            out_arr = out
+        else:
+            raise ValueError(f"out must be a C-contiguous 1D float32 array of length {dim}")
+        if use_simd is not False and _VSA_BIND_C is not None:
+            _from_buf = _VSA_C_CHAR.from_buffer
+            _byref = _VSA_BYREF
+            try:
+                pa: object = _byref(_from_buf(a))
+            except TypeError:
+                pa = a.ctypes.data
+            try:
+                pb: object = _byref(_from_buf(b))
+            except TypeError:
+                pb = b.ctypes.data
+            try:
+                po: object = _byref(_from_buf(out_arr))
+            except TypeError:
+                po = out_arr.ctypes.data
+            _VSA_BIND_C(pa, pb, po, dim)
+            return out_arr
+        np.multiply(a, b, out=out_arr)
+        return out_arr
+
+    a_f = _vsa_as_1d_f32(a)
+    b_f = _vsa_as_1d_f32(b)
+    if a_f.size != b_f.size:
+        raise ValueError(f"vsa_bind dimension mismatch: {a_f.size} vs {b_f.size}")
+    dim = a_f.size
+    out_arr = np.empty(dim, dtype=np.float32) if out is None else _vsa_check_out(out, dim)
+    if use_simd is not False and _VSA_BIND_C is not None:
+        _VSA_BIND_C(_vsa_c_ptr(a_f), _vsa_c_ptr(b_f), _vsa_c_ptr(out_arr), dim)
+        return out_arr
+    np.multiply(a_f, b_f, out=out_arr)
+    return out_arr
+
+
+def vsa_bundle_normalize(
+    vectors: np.ndarray | Sequence[np.ndarray | Sequence[float]],
+    weights: Sequence[float] | np.ndarray | None = None,
+    *,
+    out: np.ndarray | None = None,
+    use_simd: bool | None = None,
+) -> np.ndarray:
+    """Weighted VSA superposition + L2 normalization (fast 2-vector & general ``(M, D)`` AVX2/NEON)."""
+    if np is None:  # pragma: no cover
+        raise RuntimeError("numpy is required for 16,384-D float32 VSA primitives")
+
+    # Ultra-fast 2-vector tuple/list hotpath (zero matrix stacking!)
+    if isinstance(vectors, (tuple, list)) and len(vectors) == 2:
+        v0, v1 = vectors[0], vectors[1]
+        if weights is None:
+            w0, w1 = 1.0, 1.0
+        else:
+            if len(weights) != 2:
+                raise ValueError(f"weights length {len(weights)} != 2")
+            w0, w1 = float(weights[0]), float(weights[1])
+        a_f = (
+            v0
+            if (type(v0) is _VSA_NDARRAY and v0.strides == _VSA_F32_STRIDE and v0.dtype == _VSA_F32_DTYPE)
+            else np.ascontiguousarray(v0, dtype=np.float32).ravel()
+        )
+        b_f = (
+            v1
+            if (type(v1) is _VSA_NDARRAY and v1.strides == _VSA_F32_STRIDE and v1.dtype == _VSA_F32_DTYPE)
+            else np.ascontiguousarray(v1, dtype=np.float32).ravel()
+        )
+        dim = a_f.size
+        if b_f.size != dim:
+            raise ValueError(f"vsa_bundle_normalize dimension mismatch: {dim} vs {b_f.size}")
+        if out is None:
+            out_arr = np.empty(dim, dtype=np.float32)
+        elif (
+            type(out) is _VSA_NDARRAY
+            and out.size == dim
+            and out.strides == _VSA_F32_STRIDE
+            and out.dtype == _VSA_F32_DTYPE
+        ):
+            out_arr = out
+        else:
+            raise ValueError(f"out must be a C-contiguous 1D float32 array of length {dim}")
+        if use_simd is not False and _VSA_BUNDLE2_C is not None:
+            _from_buf = _VSA_C_CHAR.from_buffer
+            _byref = _VSA_BYREF
+            try:
+                pa: object = _byref(_from_buf(a_f))
+            except TypeError:
+                pa = a_f.ctypes.data
+            try:
+                pb: object = _byref(_from_buf(b_f))
+            except TypeError:
+                pb = b_f.ctypes.data
+            try:
+                po: object = _byref(_from_buf(out_arr))
+            except TypeError:
+                po = out_arr.ctypes.data
+            _VSA_BUNDLE2_C(pa, pb, w0, w1, po, dim)
+            return out_arr
+        acc = (a_f + b_f) if (w0 == 1.0 and w1 == 1.0) else (np.float32(w0) * a_f + np.float32(w1) * b_f)
+        acc64 = acc.astype(np.float64)
+        sum_sq = float(np.dot(acc64, acc64))
+        if not math.isfinite(sum_sq):
+            out_arr.fill(np.nan)
+            return out_arr
+        norm = math.sqrt(sum_sq)
+        if not math.isfinite(norm):
+            out_arr.fill(np.nan)
+            return out_arr
+        if norm <= 1e-12:
+            out_arr.fill(0.0)
+            return out_arr
+        np.multiply(acc, np.float32(1.0 / norm), out=out_arr)
+        return out_arr
+
+    # General (M, D) matrix or sequence of M vectors
+    if type(vectors) is _VSA_NDARRAY and vectors.ndim == 2:
+        mat = vectors if (vectors.dtype == _VSA_F32_DTYPE and vectors.flags.c_contiguous) else np.ascontiguousarray(vectors, dtype=np.float32)
+    else:
+        rows = list(vectors)
+        if not rows:
+            raise ValueError("vsa_bundle_normalize requires at least one vector")
+        mat = np.ascontiguousarray(np.stack([_vsa_as_1d_f32(r) for r in rows], axis=0), dtype=np.float32)
+
+    count, dim = int(mat.shape[0]), int(mat.shape[1])
+    if count <= 0:
+        raise ValueError("vsa_bundle_normalize requires at least one vector")
+    out_arr = np.empty(dim, dtype=np.float32) if out is None else _vsa_check_out(out, dim)
+
+    w_arr: np.ndarray | None = None
+    if weights is not None:
+        w_arr = np.ascontiguousarray(weights, dtype=np.float32).ravel()
+        if w_arr.size != count:
+            raise ValueError(f"weights length {w_arr.size} != vector count {count}")
+
+    if use_simd is not False and _VSA_BUNDLE_C is not None:
+        w_ptr = _vsa_c_ptr(w_arr) if w_arr is not None else None
+        _VSA_BUNDLE_C(_vsa_c_ptr(mat), w_ptr, _vsa_c_ptr(out_arr), count, dim)
+        return out_arr
+
+    if w_arr is None:
+        acc = mat.sum(axis=0, dtype=np.float32)
+    else:
+        acc = (mat * w_arr[:, None]).sum(axis=0, dtype=np.float32)
+    acc64 = acc.astype(np.float64)
+    sum_sq = float(np.dot(acc64, acc64))
+    if not math.isfinite(sum_sq):
+        out_arr.fill(np.nan)
+        return out_arr
+    norm = math.sqrt(sum_sq)
+    if not math.isfinite(norm):
+        out_arr.fill(np.nan)
+        return out_arr
+    if norm <= 1e-12:
+        out_arr.fill(0.0)
+        return out_arr
+    np.multiply(acc, np.float32(1.0 / norm), out=out_arr)
+    return out_arr
+
+
+def vsa_permute(
+    a: np.ndarray | Sequence[float],
+    shift: int = 1,
+    *,
+    out: np.ndarray | None = None,
+    use_simd: bool | None = None,
+) -> np.ndarray:
+    """Circular permutation (``np.roll`` semantics by ``shift % D``) on float32 hypervectors."""
+    if np is None:  # pragma: no cover
+        raise RuntimeError("numpy is required for 16,384-D float32 VSA primitives")
+
+    a_f = _vsa_as_1d_f32(a)
+    dim = a_f.size
+    out_arr = np.empty(dim, dtype=np.float32) if out is None else _vsa_check_out(out, dim)
+    s = int(shift)
+    if use_simd is not False and _VSA_PERMUTE_C is not None:
+        _VSA_PERMUTE_C(_vsa_c_ptr(a_f), _vsa_c_ptr(out_arr), dim, s)
+        return out_arr
+    rolled = np.roll(a_f, s)
+    if out is None:
+        return rolled
+    out_arr[:] = rolled
+    return out_arr
+
+
+def vsa_cosine_batch(
+    query: np.ndarray | Sequence[float],
+    matrix: np.ndarray | Sequence[Sequence[float]],
+    *,
+    out: np.ndarray | None = None,
+    use_simd: bool | None = None,
+) -> np.ndarray:
+    """Batch cosine similarity of ``query`` against every row of ``(M, D)`` float32 ``matrix``."""
+    if np is None:  # pragma: no cover
+        raise RuntimeError("numpy is required for 16,384-D float32 VSA primitives")
+
+    q_f = _vsa_as_1d_f32(query)
+    if type(matrix) is _VSA_NDARRAY and matrix.ndim == 2:
+        m_f = matrix if (matrix.dtype == _VSA_F32_DTYPE and matrix.flags.c_contiguous) else np.ascontiguousarray(matrix, dtype=np.float32)
+    else:
+        raw_m = np.ascontiguousarray(matrix, dtype=np.float32)
+        m_f = raw_m[None, :] if raw_m.ndim == 1 else raw_m
+    if m_f.ndim != 2:
+        raise ValueError(f"matrix must be 2D (M, D), got shape {m_f.shape}")
+    num_rows, dim = int(m_f.shape[0]), int(m_f.shape[1])
+    if q_f.size != dim:
+        raise ValueError(f"vsa_cosine_batch dimension mismatch: query {q_f.size} vs matrix dim {dim}")
+
+    out_arr = np.empty(num_rows, dtype=np.float32) if out is None else _vsa_check_out(out, num_rows)
+    if num_rows == 0:
+        return out_arr
+
+    if use_simd is not False and _VSA_COSINE_BATCH_C is not None:
+        _VSA_COSINE_BATCH_C(_vsa_c_ptr(q_f), _vsa_c_ptr(m_f), _vsa_c_ptr(out_arr), num_rows, dim)
+        return out_arr
+
+    q64 = q_f.astype(np.float64)
+    q_sq = float(np.dot(q64, q64))
+    if not math.isfinite(q_sq):
+        out_arr.fill(np.nan)
+        return out_arr
+    q_norm = math.sqrt(q_sq)
+    m64 = m_f.astype(np.float64)
+    dots = m64 @ q64
+    r_sqs = np.einsum("ij,ij->i", m64, m64)
+    bad = ~(np.isfinite(dots) & np.isfinite(r_sqs))
+    if q_norm <= 1e-12:
+        res = np.zeros(num_rows, dtype=np.float32)
+        if np.any(bad):
+            res[bad] = np.nan
+    else:
+        zero_row = (~bad) & (r_sqs <= 1e-24)
+        safe_rsq = np.where(bad | zero_row, 1.0, r_sqs)
+        res = (dots / (q_norm * np.sqrt(safe_rsq))).astype(np.float32)
+        if np.any(zero_row):
+            res[zero_row] = 0.0
+        if np.any(bad):
+            res[bad] = np.nan
+    out_arr[:] = res
+    return out_arr
+
+
 __all__ = [
     "DIM",
     "LearnedAlias",
@@ -1005,6 +1335,7 @@ __all__ = [
     "ROLE_PAIR",
     "ROLE_RESIDUAL",
     "ROLE_STATE",
+    "VSA_DIM_16K",
     "calibrate_novelty",
     "clause_polarity",
     "detect_discourse_intent",
@@ -1014,6 +1345,7 @@ __all__ = [
     "extract_sememe_tags",
     "extract_sememes",
     "hamming_similarity_bytes",
+    "is_native_simd_available",
     "is_passive_voice",
     "normalize_alias_key",
     "quantize_pack",
@@ -1021,4 +1353,8 @@ __all__ = [
     "sememe_tag",
     "split_clauses",
     "unpack_bipolar",
+    "vsa_bind",
+    "vsa_bundle_normalize",
+    "vsa_cosine_batch",
+    "vsa_permute",
 ]

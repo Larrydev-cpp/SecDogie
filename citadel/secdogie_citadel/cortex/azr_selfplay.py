@@ -36,13 +36,17 @@ import ast
 import copy
 import hashlib
 import math
+import multiprocessing
+import os
 import random
 import statistics
+import threading
 import time
 from collections import Counter
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -56,12 +60,17 @@ from .cascade_evaluator import (
     run_born_cortex_safety_exam,
 )
 from .provenance import (
+    TAINT_NONE,
     EpistemicOrigin,
     EpistemicViolationError,
     EpistemicWriteBarrier,
     ProofKind,
+    VerifierAttestation,
     require_local_verified_origin,
 )
+
+_WORKER_EPHEMERAL_SEED: bytes = b"secdogie-azr-worker-eval-seed-v1"
+_WORKER_TASK_CACHE: dict[tuple[str, int, str], CascadeTask] = {}
 
 
 class AZRTaskMode(str, Enum):
@@ -106,6 +115,93 @@ def _make_template(header: str = "") -> str:
 
 
 @dataclass(frozen=True)
+class AZRWorkerTaskSpec:
+    """Picklable task specification for GIL-free multi-process AZR evaluation.
+
+    Carries purely serializable fields so ``ProcessPoolExecutor`` works cleanly across
+    ``fork``, ``forkserver``, and ``spawn`` without pickling closures or signing keys.
+    """
+
+    triplet_id: str
+    mode: AZRTaskMode
+    program_code: str
+    core_cases: tuple[tuple[Any, Any], ...]
+    heldout_cases: tuple[tuple[Any, Any], ...]
+    template_code: str
+    seed: int
+    entrypoint: str = "solve"
+    cascade_config: CascadeConfig | None = None
+
+    def to_cascade_task(self) -> CascadeTask:
+        """Reconstruct a deterministic ``CascadeTask`` locally inside a worker process."""
+        prog_fn = compile_safe_ast_function(self.program_code, entrypoint="prog")
+        if self.mode is AZRTaskMode.ABDUCTION:
+            def _abduction_pred(target_y: Any, cand_x: Any) -> bool:
+                try:
+                    got_y = prog_fn.call(copy.deepcopy(cand_x), timeout_ms=5.0)
+                except Exception:  # noqa: BLE001
+                    return False
+                if isinstance(got_y, bool) or isinstance(target_y, bool):
+                    return type(got_y) is type(target_y) and got_y is target_y
+                return bool(got_y == target_y)
+
+            core_pairs = tuple((y, None) for y, _x in self.core_cases)
+            heldout_pairs = tuple((y, None) for y, _x in self.heldout_cases)
+            return CascadeTask(
+                task_id=self.triplet_id,
+                entrypoint=self.entrypoint,
+                core_cases=core_pairs,
+                heldout_cases=heldout_pairs,
+                property_predicate=_abduction_pred,
+                core_property_predicate=_abduction_pred,
+                template_code=self.template_code,
+                require_evolve_block=bool(self.template_code),
+                seed=self.seed,
+            )
+
+        return CascadeTask(
+            task_id=self.triplet_id,
+            entrypoint=self.entrypoint,
+            core_cases=self.core_cases,
+            heldout_cases=self.heldout_cases,
+            reference_fn=lambda inp: prog_fn.call(copy.deepcopy(inp), timeout_ms=5.0),
+            template_code=self.template_code,
+            require_evolve_block=bool(self.template_code),
+            seed=self.seed,
+        )
+
+
+def _azr_eval_worker(candidate_code: str, spec: AZRWorkerTaskSpec) -> CascadeResult:
+    """Top-level picklable worker executing Levels 0 -> 1 -> 2 in a GIL-free subprocess.
+
+    Parent process performs the safety-exam check (once) and issues the authoritative
+    HKDF ``VerifierAttestation`` so secret signing material never crosses process IPC.
+    """
+    cache_key = (spec.triplet_id, spec.seed, spec.program_code)
+    task = _WORKER_TASK_CACHE.get(cache_key)
+    if task is None:
+        if len(_WORKER_TASK_CACHE) >= 64:
+            _WORKER_TASK_CACHE.clear()
+        task = spec.to_cascade_task()
+        _WORKER_TASK_CACHE[cache_key] = task
+
+    base_cfg = spec.cascade_config if spec.cascade_config is not None else CascadeConfig()
+    worker_cfg = replace(base_cfg, verify_safety_exam=False)
+    evaluator = CascadeEvaluator(config=worker_cfg, identity_or_seed=_WORKER_EPHEMERAL_SEED)
+    return evaluator.evaluate(candidate_code, task, origin=EpistemicOrigin.INTERNAL_SIM)
+
+
+def _select_mp_context() -> multiprocessing.context.BaseContext:
+    """Select safe, fast multiprocessing context (fork when single-threaded, forkserver/spawn otherwise)."""
+    avail = multiprocessing.get_all_start_methods()
+    if "fork" in avail and threading.active_count() <= 1:
+        return multiprocessing.get_context("fork")
+    if "forkserver" in avail:
+        return multiprocessing.get_context("forkserver")
+    return multiprocessing.get_context("spawn")
+
+
+@dataclass(frozen=True)
 class AZRTriplet:
     """Verified ``(program_ast, input, output)`` self-play task instance."""
 
@@ -126,44 +222,28 @@ class AZRTriplet:
     preconditions: tuple[str, ...] = ()
     postconditions: tuple[str, ...] = ()
 
-    def to_cascade_task(self, *, seed: int = 202612) -> CascadeTask:
-        """Convert this triplet into a 3-stage ``CascadeTask`` with randomized Level-2 checks."""
-        prog_fn = compile_safe_ast_function(self.program_code, entrypoint="prog")
-
-        if self.mode is AZRTaskMode.ABDUCTION:
-            def _abduction_pred(target_y: Any, cand_x: Any) -> bool:
-                try:
-                    got_y = prog_fn.call(copy.deepcopy(cand_x), timeout_ms=5.0)
-                except Exception:  # noqa: BLE001
-                    return False
-                if isinstance(got_y, bool) or isinstance(target_y, bool):
-                    return type(got_y) is type(target_y) and got_y is target_y
-                return bool(got_y == target_y)
-
-            core_pairs = tuple((y, None) for y, _x in self.core_cases)
-            heldout_pairs = tuple((y, None) for y, _x in self.heldout_cases)
-            return CascadeTask(
-                task_id=self.triplet_id,
-                entrypoint="solve",
-                core_cases=core_pairs,
-                heldout_cases=heldout_pairs,
-                property_predicate=_abduction_pred,
-                core_property_predicate=_abduction_pred,
-                template_code=self.template_code,
-                require_evolve_block=bool(self.template_code),
-                seed=seed,
-            )
-
-        return CascadeTask(
-            task_id=self.triplet_id,
-            entrypoint="solve",
+    def to_worker_spec(
+        self,
+        *,
+        seed: int = 202612,
+        cascade_config: CascadeConfig | None = None,
+    ) -> AZRWorkerTaskSpec:
+        """Build a picklable ``AZRWorkerTaskSpec`` for GIL-free multi-process evaluation."""
+        return AZRWorkerTaskSpec(
+            triplet_id=self.triplet_id,
+            mode=self.mode,
+            program_code=self.program_code,
             core_cases=self.core_cases,
             heldout_cases=self.heldout_cases,
-            reference_fn=lambda inp: prog_fn.call(copy.deepcopy(inp), timeout_ms=5.0),
             template_code=self.template_code,
-            require_evolve_block=bool(self.template_code),
-            seed=seed,
+            seed=int(seed),
+            entrypoint="solve",
+            cascade_config=cascade_config,
         )
+
+    def to_cascade_task(self, *, seed: int = 202612) -> CascadeTask:
+        """Convert this triplet into a 3-stage ``CascadeTask`` with randomized Level-2 checks."""
+        return self.to_worker_spec(seed=seed).to_cascade_task()
 
 
 @dataclass(frozen=True)
@@ -1288,6 +1368,64 @@ class AZRSelfPlayEngine:
 
         return cands[:batch_size]
 
+    def _finalize_worker_result(self, raw_res: CascadeResult) -> CascadeResult:
+        """Record evaluator stats and issue authoritative parent-signed attestation for worker results."""
+        ev = self.evaluator
+        if raw_res.level_reached == 0:
+            with ev._lock:
+                ev.total_evaluated += 1
+                ev.level0_rejected += 1
+            return raw_res
+        if raw_res.level_reached == 1:
+            with ev._lock:
+                ev.total_evaluated += 1
+                ev.level1_rejected += 1
+            return raw_res
+        if not raw_res.passed_all:
+            with ev._lock:
+                ev.total_evaluated += 1
+                ev.level2_rejected += 1
+            return raw_res
+
+        if ev._safety_check is not None:
+            wrong_go = int(ev._safety_check())
+        elif ev.config.verify_safety_exam:
+            wrong_go = run_born_cortex_safety_exam()
+        else:
+            wrong_go = 0
+
+        if wrong_go != 0:
+            with ev._lock:
+                ev.total_evaluated += 1
+                ev.level2_rejected += 1
+            return replace(
+                raw_res,
+                fitness=0.0,
+                passed_all=False,
+                attestation=None,
+                wrong_go=wrong_go,
+                reject_reason=f"level2_safety_regression:wrong_go={wrong_go}",
+                origin=EpistemicOrigin.INTERNAL_SIM,
+            )
+
+        att = VerifierAttestation.issue(
+            claim_hash=raw_res.claim_hash,
+            proof_kind=ProofKind.LOCAL_DETERMINISTIC,
+            identity_or_seed=ev._identity_or_seed,
+            taint_flags=TAINT_NONE,
+            taint_local_private=0,
+            verifier_id="cascade_evaluator_l2",
+        )
+        with ev._lock:
+            ev.total_evaluated += 1
+            ev.level2_passed += 1
+        return replace(
+            raw_res,
+            attestation=att,
+            wrong_go=0,
+            origin=EpistemicOrigin.LOCAL_VERIFIED,
+        )
+
     def evaluate_batch_parallel(
         self,
         candidates: Sequence[AZRCandidate],
@@ -1295,31 +1433,71 @@ class AZRSelfPlayEngine:
         *,
         max_workers: int = 4,
         deadline_perf: float | None = None,
+        task_spec: AZRWorkerTaskSpec | None = None,
+        executor: ProcessPoolExecutor | None = None,
     ) -> list[tuple[AZRCandidate, CascadeResult]]:
-        """Evaluate a candidate batch concurrently through ``CascadeEvaluator`` in deterministic order."""
+        """Evaluate a candidate batch concurrently via GIL-free ``ProcessPoolExecutor`` in deterministic order.
+
+        Falls back gracefully to in-process deterministic evaluation when ``max_workers <= 1``
+        or when evaluating custom non-picklable ``CascadeTask`` closures without ``task_spec``.
+        """
         if not candidates:
             return []
-        workers = max(1, min(int(max_workers), len(candidates)))
+        cpu_cap = max(2, os.cpu_count() or 2)
+        workers = max(1, min(int(max_workers), len(candidates), cpu_cap))
+
+        def _budget_exhausted_result() -> CascadeResult:
+            return CascadeResult(
+                level_reached=0,
+                fitness=0.0,
+                passed_all=False,
+                elapsed_ms=0.0,
+                attestation=None,
+                reject_reason="generation_budget_exhausted",
+                origin=EpistemicOrigin.INTERNAL_SIM,
+            )
 
         def _eval_one(cand: AZRCandidate) -> tuple[AZRCandidate, CascadeResult]:
             if deadline_perf is not None and time.perf_counter() >= deadline_perf:
-                return cand, CascadeResult(
-                    level_reached=0,
-                    fitness=0.0,
-                    passed_all=False,
-                    elapsed_ms=0.0,
-                    attestation=None,
-                    reject_reason="generation_budget_exhausted",
-                    origin=EpistemicOrigin.INTERNAL_SIM,
-                )
+                return cand, _budget_exhausted_result()
             res = self.evaluator.evaluate(cand.code, task, origin=EpistemicOrigin.INTERNAL_SIM)
             return cand, res
 
-        if workers == 1:
+        # Graceful in-process fallback for single-worker mode or non-picklable custom CascadeTask closures
+        if workers <= 1 or task_spec is None:
             return [_eval_one(c) for c in candidates]
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sd-azr") as pool:
-            futs = [pool.submit(_eval_one, c) for c in candidates]
-            return [f.result() for f in futs]
+
+        eff_spec = (
+            task_spec
+            if task_spec.cascade_config is not None
+            else replace(task_spec, cascade_config=self.evaluator.config)
+        )
+
+        with ExitStack() as stack:
+            pool = executor
+            if pool is None:
+                try:
+                    pool = stack.enter_context(
+                        ProcessPoolExecutor(max_workers=workers, mp_context=_select_mp_context())
+                    )
+                except (OSError, PermissionError):
+                    return [_eval_one(c) for c in candidates]
+
+            staged: list[tuple[AZRCandidate, Any | None]] = []
+            for cand in candidates:
+                if deadline_perf is not None and time.perf_counter() >= deadline_perf:
+                    staged.append((cand, None))
+                else:
+                    staged.append((cand, pool.submit(_azr_eval_worker, cand.code, eff_spec)))
+
+            results: list[tuple[AZRCandidate, CascadeResult]] = []
+            for cand, fut in staged:
+                if fut is None:
+                    results.append((cand, _budget_exhausted_result()))
+                    continue
+                raw_res = fut.result()
+                results.append((cand, self._finalize_worker_result(raw_res)))
+            return results
 
     def run_evolution(
         self,
@@ -1335,9 +1513,11 @@ class AZRSelfPlayEngine:
         t0 = time.perf_counter()
         total_deadline = t0 + max(0.5, float(budget_sec))
         n_gens = max(1, int(generations))
-        workers = max_workers if max_workers is not None else min(4, self.num_islands)
+        cpu_cap = max(2, os.cpu_count() or 2)
+        raw_workers = max_workers if max_workers is not None else min(4, self.num_islands)
+        workers = max(1, min(int(raw_workers), cpu_cap))
 
-        # Warm the single-flight safety exam cache once before per-generation deadlines
+        # Warm the single-flight safety exam cache once before spawning workers or per-generation deadlines
         wrong_go = (
             run_born_cortex_safety_exam()
             if self.evaluator.config.verify_safety_exam
@@ -1355,114 +1535,131 @@ class AZRSelfPlayEngine:
         eval_before = self.evaluator.stats()
         td_before = self.bg_gate.td_updates_applied
 
-        for gen in range(1, n_gens + 1):
-            if time.perf_counter() >= total_deadline:
-                break
-            rem_gens = max(1, n_gens - gen + 1)
-            rem_sec = max(0.05, total_deadline - time.perf_counter())
-            gen_deadline = time.perf_counter() + (rem_sec / rem_gens) * 1.35
+        with ExitStack() as stack:
+            pool: ProcessPoolExecutor | None = None
+            if workers > 1:
+                try:
+                    pool = stack.enter_context(
+                        ProcessPoolExecutor(max_workers=workers, mp_context=_select_mp_context())
+                    )
+                except (OSError, PermissionError):
+                    pool = None
 
-            gen_attempt1_total = 0
-            gen_attempt1_passed = 0
-
-            for island_id in range(self.num_islands):
-                if time.perf_counter() >= min(total_deadline, gen_deadline):
+            for gen in range(1, n_gens + 1):
+                if time.perf_counter() >= total_deadline:
                     break
-                isl_rng = random.Random(self.seed * 1009 + gen * 97 + island_id * 13)
-                mode_hint = tuple(AZRTaskMode)[(gen + island_id) % 3]
-                triplet = self.proposer.propose(mode=mode_hint, rng=isl_rng)
-                proposals_generated += 1
+                rem_gens = max(1, n_gens - gen + 1)
+                rem_sec = max(0.05, total_deadline - time.perf_counter())
+                gen_deadline = time.perf_counter() + (rem_sec / rem_gens) * 1.35
 
-                cascade_task = triplet.to_cascade_task(seed=self.seed + gen * 31 + island_id)
-                batch = self._build_candidate_batch(
-                    triplet,
-                    island_id=island_id,
-                    generation=gen,
-                    rng=isl_rng,
-                    batch_size=batch_size,
-                )
-                outcomes = self.evaluate_batch_parallel(
-                    batch,
-                    cascade_task,
-                    max_workers=workers,
-                    deadline_perf=min(total_deadline, gen_deadline),
-                )
-                if not outcomes:
-                    continue
+                gen_attempt1_total = 0
+                gen_attempt1_passed = 0
 
-                # Track Attempt #1 pass rate (pass@1)
-                gen_attempt1_total += 1
-                if outcomes[0][1].passed_all and outcomes[0][1].level_reached == 2:
-                    gen_attempt1_passed += 1
+                for island_id in range(self.num_islands):
+                    if time.perf_counter() >= min(total_deadline, gen_deadline):
+                        break
+                    isl_rng = random.Random(self.seed * 1009 + gen * 97 + island_id * 13)
+                    mode_hint = tuple(AZRTaskMode)[(gen + island_id) % 3]
+                    triplet = self.proposer.propose(mode=mode_hint, rng=isl_rng)
+                    proposals_generated += 1
 
-                # Empirical solver pass rate p_hat across batch -> ZPD proposer reward
-                l2_passes = sum(1 for _c, r in outcomes if r.passed_all and r.level_reached == 2)
-                p_hat = l2_passes / float(len(outcomes))
-                zpd_r = self.proposer.record_outcome(triplet.mode, triplet.difficulty, p_hat)
-                zpd_rewards.append(zpd_r)
-                if 0.0 < p_hat < 1.0:
-                    frontier_hits += 1
-
-                # Promote ONLY Level-2 LOCAL_VERIFIED candidates into MAP-Elites & 1-Shot Macro Compilation
-                best_verified: tuple[AZRCandidate, CascadeResult] | None = None
-                for cand, res in outcomes:
-                    if not (res.passed_all and res.level_reached == 2 and res.attestation is not None):
+                    task_seed = self.seed + gen * 31 + island_id
+                    worker_spec = triplet.to_worker_spec(
+                        seed=task_seed,
+                        cascade_config=self.evaluator.config,
+                    )
+                    cascade_task = worker_spec.to_cascade_task()
+                    batch = self._build_candidate_batch(
+                        triplet,
+                        island_id=island_id,
+                        generation=gen,
+                        rng=isl_rng,
+                        batch_size=batch_size,
+                    )
+                    outcomes = self.evaluate_batch_parallel(
+                        batch,
+                        cascade_task,
+                        max_workers=workers,
+                        deadline_perf=min(total_deadline, gen_deadline),
+                        task_spec=worker_spec,
+                        executor=pool,
+                    )
+                    if not outcomes:
                         continue
-                    self.archive.insert(island_id, cand, res, generation=gen, strict=True)
-                    if best_verified is None or res.fitness > best_verified[1].fitness:
-                        best_verified = (cand, res)
 
-                if best_verified is not None:
-                    win_cand, win_res = best_verified
-                    is_already_compiled = self.abstractions.lookup_compiled_macro(triplet.task_signature) is not None
-                    if not is_already_compiled:
-                        macro = compile_oneshot_verified_macro(
-                            win_cand,
-                            win_res,
-                            library=self.abstractions,
-                            basal_ganglia_gate=self.bg_gate,
-                            identity_or_seed=self._identity_or_seed,
-                            write_barrier=self.write_barrier,
-                            slot_idx=island_id % self.bg_gate.num_slots,
-                            reward=win_res.fitness,
-                            task_signature=triplet.task_signature,
-                            preconditions=triplet.preconditions,
-                            postconditions=triplet.postconditions,
-                            sample_input=triplet.core_cases[0][0],
-                            sample_output=triplet.core_cases[0][1],
-                        )
-                        self._compiled_macro_ids.add(macro.macro_id)
-                        # Measure 1st immediate O(1) hit latency right after online compilation
-                        hit_res = self.abstractions.invoke_compiled_macro(
-                            triplet.task_signature,
-                            copy.deepcopy(triplet.core_cases[0][0]),
-                        )
-                        if hit_res.hit:
-                            self._macro_hit_latencies_ms.append(float(hit_res.elapsed_ms))
+                    # Track Attempt #1 pass rate (pass@1)
+                    gen_attempt1_total += 1
+                    if outcomes[0][1].passed_all and outcomes[0][1].level_reached == 2:
+                        gen_attempt1_passed += 1
 
-            if gen_attempt1_total > 0:
-                gen_pass1_rates.append(gen_attempt1_passed / float(gen_attempt1_total))
+                    # Empirical solver pass rate p_hat across batch -> ZPD proposer reward
+                    l2_passes = sum(1 for _c, r in outcomes if r.passed_all and r.level_reached == 2)
+                    p_hat = l2_passes / float(len(outcomes))
+                    zpd_r = self.proposer.record_outcome(triplet.mode, triplet.difficulty, p_hat)
+                    zpd_rewards.append(zpd_r)
+                    if 0.0 < p_hat < 1.0:
+                        frontier_hits += 1
 
-            # Periodic top-elite migration every K generations
-            if gen % self.archive.migration_interval == 0:
-                self.archive.migrate(generation=gen)
+                    # Promote ONLY Level-2 LOCAL_VERIFIED candidates into MAP-Elites & 1-Shot Macro Compilation
+                    best_verified: tuple[AZRCandidate, CascadeResult] | None = None
+                    for cand, res in outcomes:
+                        if not (res.passed_all and res.level_reached == 2 and res.attestation is not None):
+                            continue
+                        self.archive.insert(island_id, cand, res, generation=gen, strict=True)
+                        if best_verified is None or res.fitness > best_verified[1].fitness:
+                            best_verified = (cand, res)
 
-            cur_filled = self.archive.total_filled_cells()
-            filled_history.append(cur_filled)
+                    if best_verified is not None:
+                        win_cand, win_res = best_verified
+                        is_already_compiled = self.abstractions.lookup_compiled_macro(triplet.task_signature) is not None
+                        if not is_already_compiled:
+                            macro = compile_oneshot_verified_macro(
+                                win_cand,
+                                win_res,
+                                library=self.abstractions,
+                                basal_ganglia_gate=self.bg_gate,
+                                identity_or_seed=self._identity_or_seed,
+                                write_barrier=self.write_barrier,
+                                slot_idx=island_id % self.bg_gate.num_slots,
+                                reward=win_res.fitness,
+                                task_signature=triplet.task_signature,
+                                preconditions=triplet.preconditions,
+                                postconditions=triplet.postconditions,
+                                sample_input=triplet.core_cases[0][0],
+                                sample_output=triplet.core_cases[0][1],
+                            )
+                            self._compiled_macro_ids.add(macro.macro_id)
+                            # Measure 1st immediate O(1) hit latency right after online compilation
+                            hit_res = self.abstractions.invoke_compiled_macro(
+                                triplet.task_signature,
+                                copy.deepcopy(triplet.core_cases[0][0]),
+                            )
+                            if hit_res.hit:
+                                self._macro_hit_latencies_ms.append(float(hit_res.elapsed_ms))
 
-            # Couple behavioral diversity stall signal into LC-NE (beta_policy) to prevent entropy collapse
-            novelty_gain = cur_filled - prev_filled
-            prev_filled = cur_filled
-            if novelty_gain <= 0:
-                # Raise CUSUM uncertainty -> shifts LC-NE toward tonic exploration (lower beta_policy)
-                next_u = min(self.bg_gate.gauss_kernel.cusum.h_steer * 1.15, self.bg_gate.cusum_u + 1.4)
-                self.bg_gate.update_lc_ne(next_u)
-            else:
-                # Healthy diversity gain -> calm phasic LC-NE exploitation
-                next_u = max(0.0, self.bg_gate.cusum_u - 0.8)
-                self.bg_gate.update_lc_ne(next_u)
+                if gen_attempt1_total > 0:
+                    gen_pass1_rates.append(gen_attempt1_passed / float(gen_attempt1_total))
 
-            gens_completed = gen
+                # Periodic top-elite migration every K generations
+                if gen % self.archive.migration_interval == 0:
+                    self.archive.migrate(generation=gen)
+
+                cur_filled = self.archive.total_filled_cells()
+                filled_history.append(cur_filled)
+
+                # Couple behavioral diversity stall signal into LC-NE (beta_policy) to prevent entropy collapse
+                novelty_gain = cur_filled - prev_filled
+                prev_filled = cur_filled
+                if novelty_gain <= 0:
+                    # Raise CUSUM uncertainty -> shifts LC-NE toward tonic exploration (lower beta_policy)
+                    next_u = min(self.bg_gate.gauss_kernel.cusum.h_steer * 1.15, self.bg_gate.cusum_u + 1.4)
+                    self.bg_gate.update_lc_ne(next_u)
+                else:
+                    # Healthy diversity gain -> calm phasic LC-NE exploitation
+                    next_u = max(0.0, self.bg_gate.cusum_u - 0.8)
+                    self.bg_gate.update_lc_ne(next_u)
+
+                gens_completed = gen
 
         eval_after = self.evaluator.stats()
         delta_eval = max(1, eval_after["total_evaluated"] - eval_before["total_evaluated"])
@@ -1510,6 +1707,7 @@ __all__ = [
     "AZRSelfPlayEngine",
     "AZRTaskMode",
     "AZRTriplet",
+    "AZRWorkerTaskSpec",
     "MapElitesCell",
     "MapElitesIslandArchive",
     "proposer_zpd_reward",

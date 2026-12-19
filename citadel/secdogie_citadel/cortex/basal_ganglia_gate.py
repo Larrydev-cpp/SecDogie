@@ -32,19 +32,36 @@ Red Lines R1–R6: zero external weights, zero PyTorch/HF, zero regex, zero pixe
 """
 from __future__ import annotations
 
+import ctypes
 import math
+import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from .gauss_gate_core import (
+    _BYREF,
+    _C_CHAR,
+    _CUSUM_REASON_BY_CODE,
+    _F32_DTYPE,
+    _F64_DTYPE,
+    _GATE_ACTION_BY_CODE,
+    _NDARRAY,
+    _TUPLE_NEW,
     MAX_MANIFOLD_DIM,
     CUSUMDecision,
     GateAction,
     GaussGateKernel,
     ManifoldScores,
+    _as_1d_f64,
+    _c_ptr,
+    _prep_vec_ptr,
+    _SDGaussBGLayout,
+    _tau_safe_c_vec,
+    get_native_simd_lib,
+    is_native_simd_available,
 )
 from .provenance import (
     TAINT_SHADOW_ROLLOUT,
@@ -61,6 +78,15 @@ from .rsi import MAX_CALIBRATE_DELTA
 DEFAULT_WN_MIN: float = 0.05
 DEFAULT_THETA_TONIC: float = 1.2
 DEFAULT_THETA_TH: float = 0.6
+
+_SIMD_LIB = get_native_simd_lib()
+_SD_BG_EVAL_SLOTS = _SIMD_LIB.sd_bg_evaluate_slots if _SIMD_LIB is not None else None
+_SD_FUSED_GAUSS_BG_STEP = _SIMD_LIB.sd_fused_gauss_bg_step if _SIMD_LIB is not None else None
+_PACK_26D = struct.Struct("26d")
+_UNPACK_SYNC_17D = struct.Struct("17d").unpack_from
+_UNPACK_SCORES_7D = struct.Struct("7d").unpack_from
+_UNPACK_CUSUM_6D = struct.Struct("6d").unpack_from
+_UNPACK_NM_8D = struct.Struct("8d").unpack_from
 
 
 def _softplus_arr(z: np.ndarray) -> np.ndarray:
@@ -83,8 +109,8 @@ def _sigmoid_scalar(z: float) -> float:
 
 
 def _l2_normalize_f64(vec: np.ndarray | Sequence[float], dim: int) -> np.ndarray:
-    if isinstance(vec, np.ndarray) and vec.ndim == 1 and vec.size == dim:
-        arr = vec if vec.dtype == np.float64 else vec.astype(np.float64)
+    if isinstance(vec, _NDARRAY) and vec.ndim == 1 and vec.size == dim:
+        arr = vec if vec.dtype == _F64_DTYPE else vec.astype(np.float64)
     else:
         arr = np.asarray(vec, dtype=np.float64).ravel()
         if arr.size < dim:
@@ -99,8 +125,7 @@ def _l2_normalize_f64(vec: np.ndarray | Sequence[float], dim: int) -> np.ndarray
     return (arr / math.sqrt(sq)) if sq > 1e-24 else np.zeros(dim, dtype=np.float64)
 
 
-@dataclass(frozen=True, slots=True)
-class SlotGateState:
+class SlotGateState(NamedTuple):
     """PBWM / OpAL Go-NoGo-GPi state for a single candidate slot."""
 
     slot_idx: int
@@ -112,8 +137,7 @@ class SlotGateState:
     net_value: float
 
 
-@dataclass(frozen=True, slots=True)
-class NeuromodulatoryState:
+class NeuromodulatoryState(NamedTuple):
     """Instantaneous Tonic DA + Gauss-Gate-coupled LC-NE neuromodulatory state."""
 
     rho_da: float
@@ -128,18 +152,176 @@ class NeuromodulatoryState:
     relax_slow_lock: bool
 
 
-@dataclass(frozen=True, slots=True)
-class BasalGangliaStepResult:
-    """Complete single-tick arbitration & neuromodulatory output."""
+_OBJ_NEW = object.__new__
 
-    slot_states: tuple[SlotGateState, ...]
-    winner_idx: int
-    winner_gate: float
-    max_conflict: float
-    neuromod: NeuromodulatoryState
-    gauss_scores: ManifoldScores | None = None
-    cusum_decision: CUSUMDecision | None = None
-    steered_state: np.ndarray | None = None
+
+class BasalGangliaStepResult:
+    """Immutable single-tick arbitration & neuromodulatory output.
+
+    Supports both direct construction and zero-overhead immutable ``bytes``-snapshot
+    materialization from the fused C11 AVX2 kernel (all 100% of math executes eagerly in C;
+    Python tuple boxing for ``slot_states`` / ``neuromod`` / ``gauss_scores`` / ``cusum_decision``
+    materializes on first access without aliasing across ticks).
+    """
+
+    __slots__ = (
+        "_cusum_decision",
+        "_gauss_scores",
+        "_max_conflict",
+        "_neuromod",
+        "_num_slots",
+        "_raw_snap",
+        "_rho_da",
+        "_slot_states",
+        "_steered_state",
+        "_winner_gate",
+        "_winner_idx",
+    )
+
+    def __init__(
+        self,
+        slot_states: tuple[SlotGateState, ...],
+        winner_idx: int,
+        winner_gate: float,
+        max_conflict: float,
+        neuromod: NeuromodulatoryState,
+        gauss_scores: ManifoldScores | None = None,
+        cusum_decision: CUSUMDecision | None = None,
+        steered_state: np.ndarray | None = None,
+    ) -> None:
+        self._slot_states: tuple[SlotGateState, ...] | None = slot_states
+        self._winner_idx: int = winner_idx
+        self._winner_gate: float = winner_gate
+        self._max_conflict: float = max_conflict
+        self._neuromod: NeuromodulatoryState | None = neuromod
+        self._gauss_scores: ManifoldScores | None = gauss_scores
+        self._cusum_decision: CUSUMDecision | None = cusum_decision
+        self._steered_state: np.ndarray | None = steered_state
+        self._raw_snap: bytes | None = None
+        self._rho_da: float = 0.0
+        self._num_slots: int = len(slot_states)
+
+    @classmethod
+    def _from_simd_snap(
+        cls,
+        raw_snap: bytes,
+        rho_da: float,
+        num_slots: int,
+        winner_idx: int,
+        winner_gate: float,
+        max_conflict: float,
+        steered_state: np.ndarray,
+    ) -> BasalGangliaStepResult:
+        obj = _OBJ_NEW(cls)
+        obj._slot_states = None
+        obj._winner_idx = winner_idx
+        obj._winner_gate = winner_gate
+        obj._max_conflict = max_conflict
+        obj._neuromod = None
+        obj._gauss_scores = None
+        obj._cusum_decision = None
+        obj._steered_state = steered_state
+        obj._raw_snap = raw_snap
+        obj._rho_da = rho_da
+        obj._num_slots = num_slots
+        return obj
+
+    @property
+    def winner_idx(self) -> int:
+        return self._winner_idx
+
+    @property
+    def winner_gate(self) -> float:
+        return self._winner_gate
+
+    @property
+    def max_conflict(self) -> float:
+        return self._max_conflict
+
+    @property
+    def steered_state(self) -> np.ndarray | None:
+        return self._steered_state
+
+    @property
+    def slot_states(self) -> tuple[SlotGateState, ...]:
+        val = self._slot_states
+        if val is None:
+            snap = self._raw_snap
+            assert snap is not None
+            n = self._num_slots
+            raw = struct.unpack_from(f"{n * 6}d", snap, 24 * 8)
+            _tnew = _TUPLE_NEW
+            _Slot = SlotGateState
+            val = tuple(
+                _tnew(
+                    _Slot,
+                    (i, raw[i * 6], raw[i * 6 + 1], raw[i * 6 + 2], raw[i * 6 + 3], raw[i * 6 + 4], raw[i * 6 + 5]),
+                )
+                for i in range(n)
+            )
+            self._slot_states = val
+        return val
+
+    @property
+    def neuromod(self) -> NeuromodulatoryState:
+        val = self._neuromod
+        if val is None:
+            snap = self._raw_snap
+            assert snap is not None
+            action_f = struct.unpack_from("d", snap, 7 * 8)[0]
+            u_t, g_ne, beta_policy, is_ton, sug_dmn, rel_sl, bg_v, bn_v = _UNPACK_NM_8D(snap, 13 * 8)
+            val = _TUPLE_NEW(
+                NeuromodulatoryState,
+                (
+                    self._rho_da,
+                    bg_v,
+                    bn_v,
+                    u_t,
+                    g_ne,
+                    beta_policy,
+                    "tonic" if is_ton else "phasic",
+                    _GATE_ACTION_BY_CODE[int(action_f)],
+                    bool(sug_dmn),
+                    bool(rel_sl),
+                ),
+            )
+            self._neuromod = val
+        return val
+
+    @property
+    def gauss_scores(self) -> ManifoldScores | None:
+        val = self._gauss_scores
+        if val is None and self._raw_snap is not None:
+            z_m, z_d, z_v, dm, dp, vp, snf = _UNPACK_SCORES_7D(self._raw_snap, 0)
+            val = _TUPLE_NEW(ManifoldScores, (z_m, z_d, z_v, bool(snf), dm, dp, vp))
+            self._gauss_scores = val
+        return val
+
+    @property
+    def cusum_decision(self) -> CUSUMDecision | None:
+        val = self._cusum_decision
+        if val is None and self._raw_snap is not None:
+            act_f, stat_out, residual, rising_f, cnf_f, reason_f = _UNPACK_CUSUM_6D(self._raw_snap, 7 * 8)
+            val = _TUPLE_NEW(
+                CUSUMDecision,
+                (
+                    _GATE_ACTION_BY_CODE[int(act_f)],
+                    stat_out,
+                    residual,
+                    int(rising_f),
+                    bool(cnf_f),
+                    _CUSUM_REASON_BY_CODE[int(reason_f)],
+                ),
+            )
+            self._cusum_decision = val
+        return val
+
+    def __repr__(self) -> str:
+        return (
+            f"BasalGangliaStepResult(winner_idx={self._winner_idx}, "
+            f"winner_gate={self._winner_gate:.6f}, max_conflict={self._max_conflict:.6f}, "
+            f"neuromod={self.neuromod!r})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +434,7 @@ class BasalGangliaGate:
         write_barrier: EpistemicWriteBarrier | None = None,
         identity_or_seed: Any = None,
         seed: int = 202612,
+        use_simd: bool | None = None,
     ) -> None:
         if not (1 <= int(dim) <= MAX_MANIFOLD_DIM):
             raise ValueError(f"dim must be in [1, {MAX_MANIFOLD_DIM}], got {dim}")
@@ -297,20 +480,114 @@ class BasalGangliaGate:
         self.relax_slow_lock: bool = False
 
         # Coupled Gauss-Gate kernel & cryptographic provenance barrier
-        self.gauss_kernel: GaussGateKernel = gauss_kernel or GaussGateKernel(dim=self.dim)
+        self.gauss_kernel: GaussGateKernel = gauss_kernel or GaussGateKernel(dim=self.dim, use_simd=use_simd)
         self._identity_or_seed = identity_or_seed
         self._write_barrier = write_barrier
+        self._use_simd: bool | None = use_simd
 
         # Independent non-negative striatal Go / NoGo weight matrices (W_G >= 0, W_N >= w_n_min)
         rng = np.random.default_rng(seed)
-        self.W_G: np.ndarray = np.clip(rng.uniform(0.02, 0.08, size=(self.num_slots, self.dim)), 0.0, None)
-        self.W_N: np.ndarray = np.clip(
-            rng.uniform(self.w_n_min + 0.02, self.w_n_min + 0.08, size=(self.num_slots, self.dim)),
-            self.w_n_min,
-            None,
+        self.W_G: np.ndarray = np.ascontiguousarray(
+            np.clip(rng.uniform(0.02, 0.08, size=(self.num_slots, self.dim)), 0.0, None),
+            dtype=np.float64,
+        )
+        self.W_N: np.ndarray = np.ascontiguousarray(
+            np.clip(
+                rng.uniform(self.w_n_min + 0.02, self.w_n_min + 0.08, size=(self.num_slots, self.dim)),
+                self.w_n_min,
+                None,
+            ),
+            dtype=np.float64,
         )
         self._slot_values: np.ndarray = np.zeros(self.num_slots, dtype=np.float64)
         self.td_updates_applied: int = 0
+
+        # Persistent C11 SIMD scratch buffers (zero hot-loop allocs, zero stale pointers)
+        self._dim_shape: tuple[int] = (self.dim,)
+        self._c_layout = _SDGaussBGLayout()
+        self._c_layout_ptr = _BYREF(self._c_layout)
+        self._c_params = (ctypes.c_double * 26)()
+        self._c_params_ptr = _BYREF(self._c_params)
+        self._c_out_h = np.empty(self.dim, dtype=np.float32)
+        self._c_out_h_ptr: int = int(self._c_out_h.ctypes.data)
+        self._c_out_len: int = 24 + self.num_slots * 6
+        self._c_out_buf = (ctypes.c_double * self._c_out_len)()
+        self._c_out_buf_ptr = _BYREF(self._c_out_buf)
+        self._c_slots_buf = (ctypes.c_double * (self.num_slots * 6))()
+        self._c_slots_buf_ptr = _BYREF(self._c_slots_buf)
+        self._c_slots_unpack = struct.Struct(f"{self.num_slots * 6}d").unpack_from
+        self._c_keepalive: tuple[object, ...] = ()
+        self._c_gk: object = None
+        self._c_mf: object = None
+        self._c_st: object = None
+        self._c_wg: object = None
+        self._c_wn: object = None
+        self._c_mu: object = None
+        self._c_u: object = None
+        self._c_inv_ev: object = None
+        self._c_udir: object = None
+        self._c_st_mu: object = None
+        self._c_bdanger: object = None
+        self._c_tau: object = None
+
+    def _refresh_c_layout(self, gk: GaussGateKernel) -> None:
+        mf = gk.manifold
+        st = gk.steerer
+        d = self.dim
+        r = int(st.B_danger.shape[0])
+        n_slots = self.num_slots
+
+        if self._c_out_h.size != d:
+            self._c_out_h = np.empty(d, dtype=np.float32)
+            self._c_out_h_ptr = int(self._c_out_h.ctypes.data)
+        need_len = 24 + n_slots * 6
+        if self._c_out_len != need_len:
+            self._c_out_len = need_len
+            self._c_out_buf = (ctypes.c_double * need_len)()
+            self._c_out_buf_ptr = _BYREF(self._c_out_buf)
+            self._c_slots_buf = (ctypes.c_double * (n_slots * 6))()
+            self._c_slots_buf_ptr = _BYREF(self._c_slots_buf)
+            self._c_slots_unpack = struct.Struct(f"{n_slots * 6}d").unpack_from
+
+        mu = mf.mu if (mf.mu.dtype == _F64_DTYPE and mf.mu.flags.c_contiguous) else np.ascontiguousarray(mf.mu, dtype=np.float64)
+        u_dir = mf.u_dir if (mf.u_dir.dtype == _F64_DTYPE and mf.u_dir.flags.c_contiguous) else np.ascontiguousarray(mf.u_dir, dtype=np.float64)
+        u_mat = mf.U if (mf.U.dtype == _F64_DTYPE and mf.U.flags.c_contiguous) else np.ascontiguousarray(mf.U, dtype=np.float64)
+        inv_ev = mf.inv_eigvals if (mf.inv_eigvals.dtype == _F64_DTYPE and mf.inv_eigvals.flags.c_contiguous) else np.ascontiguousarray(mf.inv_eigvals, dtype=np.float64)
+        st_mu = st.mu if (st.mu.dtype == _F64_DTYPE and st.mu.flags.c_contiguous) else np.ascontiguousarray(st.mu, dtype=np.float64)
+        b_mat = st.B_danger if (st.B_danger.dtype == _F64_DTYPE and st.B_danger.flags.c_contiguous) else np.ascontiguousarray(st.B_danger, dtype=np.float64)
+        tau_vec, tau_len = _tau_safe_c_vec(st.tau_safe, max(1, r))
+        wg = self.W_G if (self.W_G.dtype == _F64_DTYPE and self.W_G.flags.c_contiguous) else np.ascontiguousarray(self.W_G, dtype=np.float64)
+        wn = self.W_N if (self.W_N.dtype == _F64_DTYPE and self.W_N.flags.c_contiguous) else np.ascontiguousarray(self.W_N, dtype=np.float64)
+
+        lay = self._c_layout
+        lay.mu = int(mu.ctypes.data)
+        lay.U = int(u_mat.ctypes.data) if mf.rank_k > 0 else 0
+        lay.inv_eigvals = int(inv_ev.ctypes.data) if mf.rank_k > 0 else 0
+        lay.u_dir = int(u_dir.ctypes.data)
+        lay.steerer_mu = int(st_mu.ctypes.data)
+        lay.B_danger = int(b_mat.ctypes.data) if r > 0 else 0
+        lay.tau_safe = int(tau_vec.ctypes.data)
+        lay.W_G = int(wg.ctypes.data)
+        lay.W_N = int(wn.ctypes.data)
+        lay.dim = d
+        lay.rank_k = mf.rank_k
+        lay.danger_rank_r = r
+        lay.tau_safe_len = tau_len
+        lay.num_slots = n_slots
+
+        self._c_keepalive = (mu, u_dir, u_mat, inv_ev, st_mu, b_mat, tau_vec, wg, wn)
+        self._c_gk = gk
+        self._c_mf = mf
+        self._c_st = st
+        self._c_wg = self.W_G
+        self._c_wn = self.W_N
+        self._c_mu = mf.mu
+        self._c_u = mf.U
+        self._c_inv_ev = mf.inv_eigvals
+        self._c_udir = mf.u_dir
+        self._c_st_mu = st.mu
+        self._c_bdanger = st.B_danger
+        self._c_tau = st.tau_safe
 
     @property
     def beta_go(self) -> float:
@@ -444,12 +721,50 @@ class BasalGangliaGate:
         x_t: np.ndarray | Sequence[float],
         *,
         gate_action: GateAction | None = None,
+        use_simd: bool | None = None,
     ) -> tuple[SlotGateState, ...]:
         """Evaluate PBWM/OpAL Go/NoGo/GPi/thalamic gate across all slots for L2-normalized ``x_t``."""
-        x_u = _l2_normalize_f64(x_t, self.dim)
+        eff_simd = self._use_simd if use_simd is None else use_simd
         action = self.last_gate_action if gate_action is None else GateAction(int(gate_action))
+        is_abort = action is GateAction.ABORT
+
+        if eff_simd is not False and _SD_BG_EVAL_SLOTS is not None:
+            x_ptr, x_is_f32, _kx = _prep_vec_ptr(x_t, self.dim)
+            wg = self.W_G if (self.W_G.dtype == _F64_DTYPE and self.W_G.flags.c_contiguous) else np.ascontiguousarray(self.W_G, dtype=np.float64)
+            wn = self.W_N if (self.W_N.dtype == _F64_DTYPE and self.W_N.flags.c_contiguous) else np.ascontiguousarray(self.W_N, dtype=np.float64)
+            n_slots = self.num_slots
+            if len(self._c_slots_buf) != n_slots * 6:
+                self._c_slots_buf = (ctypes.c_double * (n_slots * 6))()
+                self._c_slots_buf_ptr = _BYREF(self._c_slots_buf)
+                self._c_slots_unpack = struct.Struct(f"{n_slots * 6}d").unpack_from
+            bg = self.beta_0 * (1.0 + self.rho_da)
+            bn = self.beta_0 * (1.0 - self.rho_da)
+            _SD_BG_EVAL_SLOTS(
+                x_ptr,
+                x_is_f32,
+                _c_ptr(wg),
+                _c_ptr(wn),
+                n_slots,
+                self.dim,
+                bg,
+                bn,
+                self.theta_tonic,
+                self.theta_th,
+                self.g_ne,
+                1 if is_abort else 0,
+                self._c_slots_buf_ptr,
+            )
+            vals = self._c_slots_unpack(self._c_slots_buf, 0)
+            _tnew = _TUPLE_NEW
+            _Slot = SlotGateState
+            return tuple(
+                _tnew(_Slot, (i, vals[i * 6], vals[i * 6 + 1], vals[i * 6 + 2], vals[i * 6 + 3], vals[i * 6 + 4], vals[i * 6 + 5]))
+                for i in range(n_slots)
+            )
+
+        x_u = _l2_normalize_f64(x_t, self.dim)
         if not math.isfinite(float(x_u[0])):
-            action = GateAction.ABORT
+            is_abort = True
             x_u = np.zeros(self.dim, dtype=np.float64)
 
         go_logits = (self.W_G @ x_u).tolist()
@@ -459,7 +774,6 @@ class BasalGangliaGate:
         theta_tonic = self.theta_tonic
         theta_th = self.theta_th
         g_ne = self.g_ne
-        is_abort = action is GateAction.ABORT
         _log1p = math.log1p
         _exp = math.exp
 
@@ -545,18 +859,163 @@ class BasalGangliaGate:
         h_prev: np.ndarray | Sequence[float] | None = None,
         self_state: Any = None,
         risk_level: float = 0.0,
+        use_simd: bool | None = None,
     ) -> BasalGangliaStepResult:
-        """Run one complete Gauss-Gate -> LC-NE -> Tonic DA -> PBWM/OpAL arbitration tick (< 0.2 ms)."""
+        """Run one complete Gauss-Gate -> LC-NE -> Tonic DA -> PBWM/OpAL arbitration tick (< 0.02 ms SIMD)."""
         if self_state is not None or risk_level > 0.0:
             self.update_tonic_da(self_state=self_state, risk_level=risk_level)
 
-        gg_out = self.gauss_kernel.step(h_t, h_prev=h_prev)
+        eff_simd = self._use_simd if use_simd is None else use_simd
+        gk = self.gauss_kernel
+        if eff_simd is not False and _SD_FUSED_GAUSS_BG_STEP is not None and gk.manifold.dim == self.dim:
+            mf = gk.manifold
+            cs = gk.cusum
+            st = gk.steerer
+            if (
+                gk is not self._c_gk
+                or mf is not self._c_mf
+                or st is not self._c_st
+                or self.W_G is not self._c_wg
+                or self.W_N is not self._c_wn
+                or mf.mu is not self._c_mu
+                or mf.U is not self._c_u
+                or mf.inv_eigvals is not self._c_inv_ev
+                or mf.u_dir is not self._c_udir
+                or st.mu is not self._c_st_mu
+                or st.B_danger is not self._c_bdanger
+                or st.tau_safe is not self._c_tau
+            ):
+                self._refresh_c_layout(gk)
+
+            d = self.dim
+            if type(h_t) is _NDARRAY and h_t.shape == self._dim_shape:
+                st0 = h_t.strides[0]
+                if st0 == 4 and h_t.dtype == _F32_DTYPE:
+                    try:
+                        h_ptr: object = _BYREF(_C_CHAR.from_buffer(h_t))
+                    except TypeError:
+                        h_ptr = h_t.ctypes.data
+                    h_is_f32 = 1
+                    _kh: np.ndarray | None = h_t
+                elif st0 == 8 and h_t.dtype == _F64_DTYPE:
+                    try:
+                        h_ptr = _BYREF(_C_CHAR.from_buffer(h_t))
+                    except TypeError:
+                        h_ptr = h_t.ctypes.data
+                    h_is_f32 = 0
+                    _kh = h_t
+                else:
+                    _kh = _as_1d_f64(h_t, d)
+                    h_ptr = _c_ptr(_kh)
+                    h_is_f32 = 0
+            else:
+                _kh = _as_1d_f64(h_t, d)
+                h_ptr = _c_ptr(_kh)
+                h_is_f32 = 0
+
+            if h_prev is None:
+                hp_ov_ptr: object = None
+                hp_ov_f32 = 0
+                _khp: np.ndarray | None = None
+            else:
+                hp_ov_ptr, hp_ov_f32, _khp = _prep_vec_ptr(h_prev, d)
+
+            cur_prev = gk._h_prev
+            if cur_prev is None:
+                has_prev = 0
+            else:
+                has_prev = 1
+                if cur_prev is not gk._h_prev_buf:
+                    np.copyto(gk._h_prev_buf, _as_1d_f64(cur_prev, d))
+
+            rho = self.rho_da
+            _PACK_26D.pack_into(
+                self._c_params,
+                0,
+                mf.inv_perp_var,
+                mf.mu_M,
+                mf.sigma_M,
+                mf.mu_dir,
+                mf.sigma_dir,
+                mf.mu_vel,
+                mf.sigma_vel,
+                cs.k_slack,
+                cs.h_steer,
+                cs.h_abort,
+                cs.lambda_vel,
+                float(cs.max_rising_steer_steps),
+                cs.stat,
+                float(cs.rising_steer_steps),
+                st.alpha,
+                st.delta_max,
+                rho,
+                self.beta_0,
+                self.theta_tonic,
+                self.theta_th,
+                self.g_ne_phasic,
+                self.g_ne_tonic,
+                self.beta_policy_phasic,
+                self.beta_policy_tonic,
+                self.lc_tonic_threshold,
+                0.0,
+            )
+
+            _SD_FUSED_GAUSS_BG_STEP(
+                self._c_layout_ptr,
+                self._c_params_ptr,
+                h_ptr,
+                h_is_f32,
+                hp_ov_ptr,
+                hp_ov_f32,
+                gk._h_prev_buf_ptr,
+                has_prev,
+                self._c_out_h_ptr,
+                self._c_out_buf_ptr,
+            )
+
+            out_buf = self._c_out_buf
+            (
+                act_f, stat_out, residual, rising_f, _cnf_f, _reason_f,
+                u_t, g_ne, beta_policy, is_ton, sug_dmn, rel_sl, _bg_v, _bn_v, w_idx, w_gate, max_c,
+            ) = _UNPACK_SYNC_17D(out_buf, 56)
+
+            action = _GATE_ACTION_BY_CODE[int(act_f)]
+
+            # Synchronize GaussGateKernel + StreamingCUSUMDetector state
+            cs.step_count += 1
+            cs.stat = stat_out
+            cs.rising_steer_steps = int(rising_f)
+            cs.last_action = action
+            cs.last_residual = residual
+            if not has_prev and action is not GateAction.ABORT:
+                gk._h_prev = gk._h_prev_buf
+
+            # Synchronize BasalGangliaGate LC-NE state
+            self.cusum_u = u_t
+            self.g_ne = g_ne
+            self.beta_policy = beta_policy
+            self.lc_mode = "tonic" if is_ton else "phasic"
+            self.last_gate_action = action
+            self.suggest_dmn_shift = bool(sug_dmn)
+            self.relax_slow_lock = bool(rel_sl)
+
+            return BasalGangliaStepResult._from_simd_snap(
+                bytes(out_buf),
+                rho,
+                self.num_slots,
+                int(w_idx),
+                w_gate,
+                max_c,
+                self._c_out_h.copy(),
+            )
+
+        gg_out = gk.step(h_t, h_prev=h_prev, use_simd=False)
         neuromod = self.update_lc_ne(
             gg_out.cusum.stat,
             gate_action=gg_out.action,
             is_nonfinite=gg_out.scores.is_nonfinite,
         )
-        slot_states = self.evaluate_slots(gg_out.h_out, gate_action=gg_out.action)
+        slot_states = self.evaluate_slots(gg_out.h_out, gate_action=gg_out.action, use_simd=False)
         winner = slot_states[0]
         max_conf = winner.conflict
         for s in slot_states[1:]:
@@ -708,4 +1167,5 @@ __all__ = [
     "NeuromodulatoryState",
     "SlotGateState",
     "TDUpdateResult",
+    "is_native_simd_available",
 ]
