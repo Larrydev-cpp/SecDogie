@@ -54,12 +54,32 @@ class ProofKind(IntEnum):
 
 
 class EpistemicOrigin(IntEnum):
-    """Strict provenance tag separating verified local reality from simulation, web, and quarantine."""
+    """Strict provenance tag separating verified local reality from simulation, web, quarantine, and user claims."""
 
     LOCAL_VERIFIED = 0x00
     INTERNAL_SIM = 0x01
     EXTERNAL_WEB = 0x02
     QUARANTINED = 0x03
+    USER_CLAIM = 0x04
+
+
+VERIFIED_TARGET_STORES: frozenset[str] = frozenset(
+    {
+        "verified_fact_memory",
+        "ttt_fast_weights",
+        "hippocampal_verified_anchor",
+        "skill_macro_registry",
+    }
+)
+
+CANDIDATE_TARGET_STORES: frozenset[str] = frozenset(
+    {
+        "unverified_claim_buffer",
+        "open_goal_buffer",
+        "user_claim_candidate_index",
+        "ambient_fast_lane",
+    }
+)
 
 
 class EpistemicViolationError(PermissionError):
@@ -75,6 +95,10 @@ def require_local_verified_origin(origin: EpistemicOrigin | int, *, context: str
         raise EpistemicViolationError(f"{prefix}invalid epistemic origin {origin!r}") from exc
     if resolved is not EpistemicOrigin.LOCAL_VERIFIED:
         prefix = f"{context}: " if context else ""
+        if resolved is EpistemicOrigin.USER_CLAIM:
+            raise EpistemicViolationError(
+                f"{prefix}USER_CLAIM cannot write to verified store without verifier attestation"
+            )
         raise EpistemicViolationError(
             f"{prefix}epistemic origin {resolved.name} forbidden; LOCAL_VERIFIED required"
         )
@@ -402,15 +426,96 @@ class EpistemicWriteBarrier:
         return check_private_egress(obj)
 
 
+def enforce_epistemic_write_barrier(
+    origin: EpistemicOrigin | int,
+    target_store: str,
+    attestation: VerifierAttestation | None = None,
+    *,
+    claim_hash: str | None = None,
+    identity_or_seed: Any = None,
+    write_barrier: EpistemicWriteBarrier | None = None,
+    min_proof_kind: ProofKind = ProofKind.LOCAL_DETERMINISTIC,
+    source_taint: int = TAINT_NONE,
+) -> WriteBarrierDecision:
+    """Fail-closed write barrier separating verified stores from unverified claims & simulations.
+
+    Rules:
+    - Any write targeting ``VERIFIED_TARGET_STORES`` (or any unknown store, fail-closed)
+      requires ``origin == EpistemicOrigin.LOCAL_VERIFIED`` AND a valid ``VerifierAttestation``.
+    - Any ``EpistemicOrigin.USER_CLAIM`` attempting to write to a verified store raises
+      ``EpistemicViolationError("USER_CLAIM cannot write to verified store without verifier attestation")``.
+    - Explicit non-empirical candidate buffers (``CANDIDATE_TARGET_STORES``) accept
+      ``USER_CLAIM`` / ``INTERNAL_SIM`` / ``EXTERNAL_WEB`` / ``LOCAL_VERIFIED`` while
+      blocking ``QUARANTINED``.
+    """
+    try:
+        resolved = EpistemicOrigin(int(origin))
+    except (ValueError, TypeError) as exc:
+        raise EpistemicViolationError(f"invalid epistemic origin {origin!r} for store {target_store!r}") from exc
+
+    store = str(target_store or "").strip()
+    if store in CANDIDATE_TARGET_STORES:
+        if resolved is EpistemicOrigin.QUARANTINED:
+            raise EpistemicViolationError(f"QUARANTINED origin cannot write to {store!r}")
+        return WriteBarrierDecision(
+            allowed=True,
+            reason=f"candidate_store:{store}",
+            taint_flags=int(source_taint),
+            proof_kind=attestation.proof_kind if isinstance(attestation, VerifierAttestation) else ProofKind.NONE,
+        )
+
+    # All verified stores (and any unrecognized store name, fail-closed) require LOCAL_VERIFIED + attestation
+    if resolved is EpistemicOrigin.USER_CLAIM:
+        raise EpistemicViolationError("USER_CLAIM cannot write to verified store without verifier attestation")
+    if resolved is not EpistemicOrigin.LOCAL_VERIFIED:
+        raise EpistemicViolationError(
+            f"epistemic origin {resolved.name} cannot write to verified store {store!r}; LOCAL_VERIFIED required"
+        )
+    if attestation is None or not isinstance(attestation, VerifierAttestation):
+        raise EpistemicViolationError(f"missing VerifierAttestation for verified store {store!r}")
+
+    eff_claim_hash = claim_hash if claim_hash is not None else attestation.claim_hash
+    if write_barrier is not None:
+        dec = write_barrier.evaluate_write(
+            claim_hash=eff_claim_hash,
+            attestation=attestation,
+            source_taint=source_taint,
+            origin=resolved,
+        )
+        if not dec.allowed:
+            raise EpistemicViolationError(f"verified store {store!r} rejected attestation: {dec.reason}")
+        return dec
+
+    eff_taint = int(source_taint) | int(attestation.taint_flags)
+    if attestation.claim_hash != eff_claim_hash:
+        raise EpistemicViolationError(f"verified store {store!r} rejected attestation: claim_hash_mismatch")
+    if eff_taint & TAINT_SHADOW_ROLLOUT:
+        raise EpistemicViolationError(f"verified store {store!r} rejected attestation: shadow_rollout_isolated")
+    if (eff_taint & TAINT_UNTRUSTED_WEB) and attestation.proof_kind < ProofKind.LOCAL_DETERMINISTIC:
+        raise EpistemicViolationError(f"verified store {store!r} rejected attestation: web_poisoning_blocked")
+    if attestation.proof_kind < ProofKind(int(min_proof_kind)):
+        raise EpistemicViolationError(f"verified store {store!r} rejected attestation: insufficient_proof_kind")
+    if identity_or_seed is not None and not attestation.verify(identity_or_seed):
+        raise EpistemicViolationError(f"verified store {store!r} rejected attestation: invalid_mac_128")
+    return WriteBarrierDecision(
+        allowed=True,
+        reason="ok",
+        taint_flags=eff_taint,
+        proof_kind=attestation.proof_kind,
+    )
+
+
 __all__ = [
     "ATTESTATION_HKDF_DOMAIN",
     "ATTESTATION_HKDF_SALT",
+    "CANDIDATE_TARGET_STORES",
     "EGRESS_ALLOW",
     "EGRESS_DENY",
     "TAINT_LOCAL_PRIVATE",
     "TAINT_NONE",
     "TAINT_SHADOW_ROLLOUT",
     "TAINT_UNTRUSTED_WEB",
+    "VERIFIED_TARGET_STORES",
     "EpistemicOrigin",
     "EpistemicViolationError",
     "EpistemicWriteBarrier",
@@ -420,6 +525,7 @@ __all__ = [
     "canonical_claim_hash",
     "check_private_egress",
     "derive_attestation_key",
+    "enforce_epistemic_write_barrier",
     "has_private_taint",
     "hkdf_sha256",
     "load_or_create_persistent_identity",

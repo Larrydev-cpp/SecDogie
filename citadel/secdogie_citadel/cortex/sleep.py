@@ -433,6 +433,9 @@ class SyntheticSleepReport:
     candidate_adv_wrong_go: int = 0
     shard_sha256_before: dict = None  # type: ignore[assignment]
     shard_sha256_after: dict = None  # type: ignore[assignment]
+    ambient_entries_pruned: int = 0
+    unverified_claims_pruned: int = 0
+    trait_observations_consolidated: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -455,6 +458,9 @@ class SyntheticSleepReport:
             "candidate_adv_wrong_go": int(self.candidate_adv_wrong_go),
             "shard_sha256_before": dict(self.shard_sha256_before or {}),
             "shard_sha256_after": dict(self.shard_sha256_after or {}),
+            "ambient_entries_pruned": int(self.ambient_entries_pruned),
+            "unverified_claims_pruned": int(self.unverified_claims_pruned),
+            "trait_observations_consolidated": int(self.trait_observations_consolidated),
         }
 
 
@@ -507,6 +513,9 @@ def run_synthetic_sleep_cycle(
     cortex=None,
     exam_evaluator=None,
     run_real_exam: bool = False,
+    working_memory=None,
+    anchor_store=None,
+    current_tick: int | None = None,
 ) -> SyntheticSleepReport:
     """Execute one full Synthetic Sleep cycle with DMN purge, decay, SRC, macro compile & exam lock.
 
@@ -536,6 +545,22 @@ def run_synthetic_sleep_cycle(
     if shadow_buffer is not None:
         shadow_purged = int(shadow_buffer.purge())
         shadow_remaining = int(shadow_buffer.active_count)
+
+    # 1b. PR-8: Reclaim expired AMBIENT_FAST_LANE entries, unpromoted USER_CLAIM candidates,
+    # and run steady-state consolidation on verified OtherTraitMap observations
+    eff_tick = int(current_tick) if current_tick is not None else int(current_epoch)
+    ambient_entries_pruned = 0
+    unverified_claims_pruned = 0
+    trait_observations_consolidated = 0
+    if working_memory is not None:
+        if hasattr(working_memory, "lane_router") and working_memory.lane_router is not None:
+            ambient_entries_pruned = int(working_memory.lane_router.prune_expired_ambient(eff_tick))
+        if hasattr(working_memory, "prune_unverified_claims"):
+            unverified_claims_pruned += int(working_memory.prune_unverified_claims(eff_tick))
+        if hasattr(working_memory, "other_trait_map") and working_memory.other_trait_map is not None:
+            trait_observations_consolidated = int(working_memory.other_trait_map.consolidate_sleep())
+    if anchor_store is not None and hasattr(anchor_store, "prune_unverified_candidates"):
+        unverified_claims_pruned += int(anchor_store.prune_unverified_candidates(current_tick=eff_tick))
 
     # 2. Salience decay pruning & SNR tracking
     snr_before = 0.0
@@ -647,6 +672,9 @@ def run_synthetic_sleep_cycle(
         candidate_adv_wrong_go=cand_adv_wg,
         shard_sha256_before=sha_before,
         shard_sha256_after=sha_after,
+        ambient_entries_pruned=ambient_entries_pruned,
+        unverified_claims_pruned=unverified_claims_pruned,
+        trait_observations_consolidated=trait_observations_consolidated,
     )
 
 

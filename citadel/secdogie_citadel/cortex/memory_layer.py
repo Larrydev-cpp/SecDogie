@@ -231,6 +231,8 @@ class ProductKeyMemoryLayer:
         # Sparse dictionary of occupied virtual slots (scales smoothly to mmap shards on disk)
         self._buckets: dict[int, list[MemorySlotRecord]] = {}
         self._by_concept: dict[str, MemorySlotRecord] = {}
+        self._slow_trait_slots: dict[str, dict[str, Any]] = {}
+        self.salience_policy: SalienceDecayPolicy = SalienceDecayPolicy()
         self.writes_total: int = 0
         self.epochs_used: int = 1  # Strictly one-pass write invariant
 
@@ -269,12 +271,32 @@ class ProductKeyMemoryLayer:
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> MemorySlotRecord:
         """Write one key-value fact in a SINGLE pass (5-in-1 ternary packed, zero backprop)."""
-        from .provenance import EpistemicOrigin, require_local_verified_origin
+        from .provenance import (
+            EpistemicOrigin,
+            enforce_epistemic_write_barrier,
+            require_local_verified_origin,
+        )
 
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is EpistemicOrigin.USER_CLAIM
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "verified_fact_memory",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
         require_local_verified_origin(
-            EpistemicOrigin(int(origin)),
+            resolved,
             context="ProductKeyMemoryLayer.write_once",
         )
         k_arr = np.asarray(key_vec, dtype=np.float32).ravel()
@@ -320,6 +342,9 @@ class ProductKeyMemoryLayer:
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> MemorySlotRecord:
         """Convenience single-pass text-to-5-in-1-ternary KV write."""
         return self.write_once(
@@ -329,7 +354,24 @@ class ProductKeyMemoryLayer:
             salience=salience,
             metadata=metadata,
             origin=origin,
+            attestation=attestation,
+            write_barrier=write_barrier,
+            identity_or_seed=identity_or_seed,
         )
+
+    def write_slow_trait_slot(self, trait_key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Store a local-private slow trait profile strictly stamped with ``taint_local_private=1`` (R5)."""
+        from .provenance import TAINT_LOCAL_PRIVATE
+
+        record = dict(payload)
+        record["taint_local_private"] = 1
+        record["taint_flags"] = int(record.get("taint_flags", 0) or 0) | TAINT_LOCAL_PRIVATE
+        self._slow_trait_slots[str(trait_key)] = record
+        return dict(record)
+
+    def get_slow_trait_slot(self, trait_key: str) -> dict[str, Any] | None:
+        slot = self._slow_trait_slots.get(str(trait_key))
+        return dict(slot) if slot is not None else None
 
     def get_concept(self, concept_id: str) -> MemorySlotRecord | None:
         return self._by_concept.get(concept_id)
@@ -681,12 +723,32 @@ class StreamingShardWriter:
         flags: int = 0,
         metadata: dict[str, Any] | None = None,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> int:
         """Quantize ``(key_vec, value_vec)`` to 5-in-1 ternary and stream to disk in one pass."""
-        from .provenance import EpistemicOrigin, require_local_verified_origin
+        from .provenance import (
+            EpistemicOrigin,
+            enforce_epistemic_write_barrier,
+            require_local_verified_origin,
+        )
 
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is EpistemicOrigin.USER_CLAIM
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "verified_fact_memory",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
         require_local_verified_origin(
-            EpistemicOrigin(int(origin)),
+            resolved,
             context="StreamingShardWriter.write_record",
         )
         sid, q_u = self._route_primary_slot(key_vec)
@@ -716,11 +778,24 @@ class StreamingShardWriter:
         salience: float = 1.0,
         metadata: dict[str, Any] | None = None,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> int:
         """One-pass deterministic text hashing -> 5-in-1 ternary pack -> disk stream."""
         k_vec = _hash_vec(key_text, self.key_dim, salt=b"sd-pkkey")
         v_vec = _hash_vec(value_text, self.value_dim, salt=b"sd-pkval")
-        return self.write_record(concept_id, k_vec, v_vec, salience=salience, metadata=metadata, origin=origin)
+        return self.write_record(
+            concept_id,
+            k_vec,
+            v_vec,
+            salience=salience,
+            metadata=metadata,
+            origin=origin,
+            attestation=attestation,
+            write_barrier=write_barrier,
+            identity_or_seed=identity_or_seed,
+        )
 
     def _cleanup_parts(self) -> None:
         for fh_name in ("_rows_fh", "_meta_fh"):
@@ -3570,6 +3645,56 @@ def compute_salience_decayed_weight(
     return float(w0) * math.exp(-(max(0.0, float(lam)) * dt) / denom)
 
 
+@dataclass(frozen=True)
+class SalienceDecayPolicy:
+    """Lane-aware salience decay policy separating TASK_LANE, AMBIENT_FAST_LANE, and slow traits.
+
+    - ``TASK_LANE`` uses asymmetric salience-gated exponential retention.
+    - ``AMBIENT_FAST_LANE`` uses an independent fast decay constant and strict tick TTL
+      (``ambient_ttl_ticks``) so transient banter is reclaimed during sleep without touching
+      durable task context or slow local-private trait slots.
+    - ``USER_CLAIM`` unpromoted candidates expire after ``user_claim_ttl_ticks``.
+    """
+
+    task_lam: float = 0.18
+    ambient_lam: float = 0.65
+    alpha: float = 1.2
+    beta: float = 0.45
+    ambient_ttl_ticks: int = 12
+    user_claim_ttl_ticks: int = 24
+    slow_trait_protected: bool = True
+
+    def retention_weight(
+        self,
+        w0: float,
+        delta_t: float,
+        salience: float,
+        replay_count: int = 0,
+        *,
+        lane_kind: str = "task_lane",
+    ) -> float:
+        is_ambient = str(lane_kind).lower() == "ambient_fast_lane"
+        if is_ambient and float(delta_t) >= float(self.ambient_ttl_ticks):
+            return 0.0
+        eff_lam = self.ambient_lam if is_ambient else self.task_lam
+        eff_sal = 0.0 if is_ambient else min(2.5, max(0.0, float(salience)))
+        return compute_salience_decayed_weight(
+            w0,
+            delta_t,
+            eff_sal,
+            replay_count=0 if is_ambient else replay_count,
+            lam=eff_lam,
+            alpha=self.alpha,
+            beta=self.beta,
+        )
+
+    def is_ambient_expired(self, age_ticks: int) -> bool:
+        return int(age_ticks) >= max(1, int(self.ambient_ttl_ticks))
+
+    def is_user_claim_expired(self, age_ticks: int) -> bool:
+        return int(age_ticks) >= max(1, int(self.user_claim_ttl_ticks))
+
+
 __all__ = [
     "DEFAULT_PLATE_COUNT",
     "DEFAULT_V4_DICT_BYTES",
@@ -3596,6 +3721,7 @@ __all__ = [
     "PlateManifestEntry",
     "PlateRecord",
     "ProductKeyMemoryLayer",
+    "SalienceDecayPolicy",
     "ShardManifestEntry",
     "StreamingShardWriter",
     "compute_morton_lsh_order",

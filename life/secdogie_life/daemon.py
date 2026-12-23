@@ -85,8 +85,18 @@ from secdogie_citadel.cortex import (
 )
 from secdogie_citadel.mind import (
     AbstractionLibrary,
+    AffectiveAppraisalEngine,
+    AffectiveAppraisalState,
+    BeliefEngine,
     BroadcastCandidate,
     BroadcastEvent,
+    DDMEvidenceInput,
+    DDMJudgmentResult,
+    EpistemicJudgmentGate,
+    LaneKind,
+    LaneRoutingDecision,
+    PolicyRegister,
+    PropositionKind,
     SleepAbstractionReport,
     WorkingMemory,
 )
@@ -424,6 +434,21 @@ class LifeDaemon:
         self._hippocampus_broadcast_receipts: int = 0
         self.last_broadcast: BroadcastEvent | None = None
         self.last_abstention: AbstentionDecision | None = None
+        # PR-8 Affective-Social Appraisal & Epistemic Judgment Kernel
+        self.epistemic_gate = EpistemicJudgmentGate(
+            write_barrier=self.write_barrier,
+            identity_or_seed=self.identity,
+        )
+        self.appraisal_engine = AffectiveAppraisalEngine()
+        self.belief_engine = BeliefEngine(
+            epistemic_gate=self.epistemic_gate,
+            appraisal_engine=self.appraisal_engine,
+        )
+        self.last_lane_decision: LaneRoutingDecision | None = None
+        self.last_ddm_judgment: DDMJudgmentResult | None = None
+        self.last_appraisal_state: AffectiveAppraisalState | None = None
+        self.last_policy_register: PolicyRegister | None = None
+        self.last_foreground_context: dict[str, object] = {}
         self.genesis: GenesisBootstrapper | None = None
         self.local_api: LocalLifeBridge | None = None
         self._load_last_record()
@@ -1829,6 +1854,13 @@ class LifeDaemon:
         extra_candidates: Sequence[BroadcastCandidate | dict[str, object]] = (),
         prior_score: float | None = None,
         distractor_spike: bool = False,
+        sensory_vec_16k: np.ndarray | None = None,
+        ddm_input: DDMEvidenceInput | None = None,
+        trait_observation: dict[str, float] | None = None,
+        appraisal_error: float | None = None,
+        appraisal_open_goals_norm: float | None = None,
+        appraisal_pass_rate: float | None = None,
+        proactive_priority: float | None = None,
     ) -> MicroCycleReport:
         """Advance one continuous micro-cycle of consciousness (Task / DMN / Synthetic Sleep)."""
         with self._lock:
@@ -1844,6 +1876,13 @@ class LifeDaemon:
                 extra_candidates=extra_candidates,
                 prior_score=prior_score,
                 distractor_spike=distractor_spike,
+                sensory_vec_16k=sensory_vec_16k,
+                ddm_input=ddm_input,
+                trait_observation=trait_observation,
+                appraisal_error=appraisal_error,
+                appraisal_open_goals_norm=appraisal_open_goals_norm,
+                appraisal_pass_rate=appraisal_pass_rate,
+                proactive_priority=proactive_priority,
             )
 
     def _tick_unlocked(
@@ -1860,6 +1899,13 @@ class LifeDaemon:
         extra_candidates: Sequence[BroadcastCandidate | dict[str, object]] = (),
         prior_score: float | None = None,
         distractor_spike: bool = False,
+        sensory_vec_16k: np.ndarray | None = None,
+        ddm_input: DDMEvidenceInput | None = None,
+        trait_observation: dict[str, float] | None = None,
+        appraisal_error: float | None = None,
+        appraisal_open_goals_norm: float | None = None,
+        appraisal_pass_rate: float | None = None,
+        proactive_priority: float | None = None,
     ) -> MicroCycleReport:
         t0 = time.perf_counter()
         self.cycle_count += 1
@@ -1877,6 +1923,59 @@ class LifeDaemon:
         disc_rep: DiscoveryTickReport | None = None
         res_rep: ResearchCampaignReport | None = None
         primary_disc = None
+
+        # PR-8 Step 1: ContextLaneRouter (16,384-D orthogonal deviation + Page CUSUM)
+        lane_decision: LaneRoutingDecision | None = None
+        lane_vec_16k: np.ndarray | None = None
+        if sensory_vec_16k is not None:
+            lane_vec_16k = np.asarray(sensory_vec_16k, dtype=np.float32).ravel()
+        elif human_called and sensory_override is None:
+            lane_vec_16k = self.quantizer.project_text_16k(human_input)
+        if lane_vec_16k is not None:
+            route_origin = ddm_input.origin if ddm_input is not None else EpistemicOrigin.USER_CLAIM
+            lane_decision = self.working_memory.route_context_turn(
+                lane_vec_16k,
+                content=human_input.strip(),
+                tick=self.cycle_count,
+                origin=route_origin,
+                trait_observation=trait_observation,
+            )
+            self.last_lane_decision = lane_decision
+        ambient_gate_lock = bool(
+            lane_decision is not None and lane_decision.target_kind is LaneKind.AMBIENT_FAST_LANE
+        )
+
+        # PR-8 Step 2: EpistemicJudgmentGate (DDM anti-sycophancy & open-goal preservation)
+        ddm_res: DDMJudgmentResult | None = None
+        if ddm_input is not None:
+            ddm_res = self.epistemic_gate.evaluate(ddm_input)
+        elif human_called:
+            ddm_res = self.epistemic_gate.evaluate(
+                DDMEvidenceInput(
+                    origin=EpistemicOrigin.USER_CLAIM,
+                    claim_hash=canonical_claim_hash(human_input),
+                )
+            )
+        if ddm_res is not None:
+            self.last_ddm_judgment = ddm_res
+            if ddm_res.kind is PropositionKind.UNVERIFIED_CLAIM:
+                c_hash = (
+                    ddm_input.claim_hash
+                    if (ddm_input is not None and ddm_input.claim_hash)
+                    else canonical_claim_hash(human_input or f"claim:{self.cycle_count}")
+                )
+                self.working_memory.record_unverified_claim(
+                    c_hash,
+                    human_input.strip() or c_hash,
+                    tick=self.cycle_count,
+                )
+            elif ddm_res.kind is PropositionKind.OPEN_GOAL:
+                self.working_memory.record_open_goal(
+                    f"og:{self.cycle_count}",
+                    human_input.strip() or f"open_goal:{self.cycle_count}",
+                    tick=self.cycle_count,
+                    origin=ddm_res.origin,
+                )
 
         def _maybe_run_idle_research() -> ResearchCampaignReport | None:
             if not self.cfg.enable_research_station:
@@ -1912,7 +2011,7 @@ class LifeDaemon:
                 # Unforced perturbation relaxation: evaluate neuromod on fast track without injecting drive
                 probe_vec = self._cortical_fast if self._cortical_fast is not None else feat_d
                 bg_res = self.bg_gate.step(probe_vec, h_prev=prev_slow, risk_level=risk_score)
-                eff_g: float | None = 0.0 if bg_res.neuromod.gate_action is GateAction.ABORT else None
+                eff_g: float | None = 0.0 if (bg_res.neuromod.gate_action is GateAction.ABORT or ambient_gate_lock) else None
                 rec_out = self.cortex.think_recurrent(
                     feat_d,
                     initial_state=self._cortical_fast,
@@ -1923,7 +2022,7 @@ class LifeDaemon:
                 )
             else:
                 bg_res = self.bg_gate.step(feat_d, h_prev=prev_slow, risk_level=risk_score)
-                if bg_res.neuromod.gate_action is GateAction.ABORT or distractor_spike:
+                if bg_res.neuromod.gate_action is GateAction.ABORT or distractor_spike or ambient_gate_lock:
                     eff_gate_val = 0.0
                 else:
                     eff_gate_val = bg_res.winner_gate
@@ -1969,6 +2068,11 @@ class LifeDaemon:
             # SYNTHETIC SLEEP: offline memory consolidation + DreamCoder Abstraction Sleep + Platt calibration
             from_sleep = True
             self.sleep_cycles += 1
+            # PR-8: Reclaim expired AMBIENT_FAST_LANE entries, stale USER_CLAIM buffers, and consolidate traits
+            self.working_memory.lane_router.prune_expired_ambient(self.cycle_count)
+            self.working_memory.prune_unverified_claims(self.cycle_count)
+            self.anchor_store.prune_unverified_candidates(current_tick=self.cycle_count)
+            self.working_memory.other_trait_map.consolidate_sleep()
             sensory = (
                 sensory_override
                 if sensory_override is not None
@@ -2212,6 +2316,29 @@ class LifeDaemon:
         if abstention.abstain and self.mode is CognitiveMode.TASK_POSITIVE and not human_called:
             self.mode = self.mode_controller.step(abstain_to_dmn=True)
 
+        # PR-8 Step 3: AffectiveAppraisalEngine -> PolicyRegister -> UtteranceGate & foreground context
+        eff_err = (
+            float(appraisal_error)
+            if appraisal_error is not None
+            else (0.0 if (verified_milestone and risk_score <= 0.0) else float(risk_score))
+        )
+        eff_open_goals = (
+            float(appraisal_open_goals_norm)
+            if appraisal_open_goals_norm is not None
+            else min(1.0, (len(self.pending_goals) + len(self.working_memory.open_goal_buffer)) / 5.0)
+        )
+        eff_pass_rate = float(appraisal_pass_rate) if appraisal_pass_rate is not None else float(confidence_01)
+        appraisal_state, policy_register = self.appraisal_engine.step(
+            eff_err,
+            eff_open_goals,
+            eff_pass_rate,
+            trait_map=self.working_memory.other_trait_map,
+        )
+        self.last_appraisal_state = appraisal_state
+        self.last_policy_register = policy_register
+        self.scheduler.apply_policy_register(policy_register)
+        self.last_foreground_context = self.working_memory.assemble_foreground_context()
+
         meta: dict[str, object] = {
             "cycle": self.cycle_count,
             "mode": self.mode.value,
@@ -2219,6 +2346,8 @@ class LifeDaemon:
             "g_gate": round(float(rec.effective_gate), 4),
             "cusum_u": round(float(bg_res.neuromod.cusum_u), 4),
             "abstained": abstention.abstain,
+            "appraisal_regime": appraisal_state.regime.value,
+            "active_context_lane": self.working_memory.lane_router.active_task_lane_id,
         }
         if sleep_rep is not None and sleep_rep.new_primitives:
             meta["new_primitives"] = [p.prim_id for p in sleep_rep.new_primitives]
@@ -2254,6 +2383,7 @@ class LifeDaemon:
             provenance=provenance,
             anchor_ids=(new_anchor_id,) if new_anchor_id else (),
             metadata=meta,
+            priority=proactive_priority,
         )
         if event is not None and persist:
             self._append_proactive_log(event)

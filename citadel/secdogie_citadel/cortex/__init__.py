@@ -230,6 +230,7 @@ from .hippocampal_anchor import (
     HippocampalAnchor,
     HippocampalAnchorStore,
     RVQ16KQuantizer,
+    UnverifiedAnchorCandidate,
     crc16_ccitt,
     load_canonical_basis,
     pack_causal_epoch_6b,
@@ -274,6 +275,7 @@ from .memory_layer import (
     PlateManifestEntry,
     PlateRecord,
     ProductKeyMemoryLayer,
+    SalienceDecayPolicy,
     ShardManifestEntry,
     StreamingShardWriter,
     estimate_sharded_capacity,
@@ -290,10 +292,12 @@ from .mupc_ttt import (
 )
 from .peer_layer import RecurrentCorticalResult, RecurrentPeerCortex, RecurrentStepTrace
 from .provenance import (
+    CANDIDATE_TARGET_STORES,
     TAINT_LOCAL_PRIVATE,
     TAINT_NONE,
     TAINT_SHADOW_ROLLOUT,
     TAINT_UNTRUSTED_WEB,
+    VERIFIED_TARGET_STORES,
     EpistemicOrigin,
     EpistemicViolationError,
     EpistemicWriteBarrier,
@@ -301,6 +305,7 @@ from .provenance import (
     VerifierAttestation,
     WriteBarrierDecision,
     canonical_claim_hash,
+    enforce_epistemic_write_barrier,
     require_local_verified_origin,
 )
 from .research_station import (
@@ -741,4 +746,9 @@ __all__ = [
     "compute_continuous_fitness",
     "proposer_zpd_reward",
     "run_born_cortex_safety_exam",
+    "CANDIDATE_TARGET_STORES",
+    "SalienceDecayPolicy",
+    "UnverifiedAnchorCandidate",
+    "VERIFIED_TARGET_STORES",
+    "enforce_epistemic_write_barrier",
 ]

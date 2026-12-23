@@ -85,6 +85,10 @@ class UtteranceDecision:
     surprise_score: float = 0.0
     provenance: str = ""
 
+    @property
+    def should_emit(self) -> bool:
+        return self.should_speak
+
 
 @dataclass(frozen=True)
 class ProactiveEvent:
@@ -235,7 +239,8 @@ class ProactiveUtteranceScheduler:
     Urgent triggers (``RISK_THRESHOLD`` and ``HUMAN_CALL``) bypass cooldown and ``DEEP_FOCUS``.
     Non-urgent proactive triggers (``DMN_ASSOCIATION``, ``SLEEP_INSIGHT``,
     ``OFFLINE_RELAY_REPORT``, ``GOAL_FORK_CONFIRM``, ``VERIFIED_MILESTONE``) respect
-    ``cooldown_s`` and are held in ``deferred_queue`` while the user is in ``DEEP_FOCUS``.
+    ``cooldown_s``, ``DEEP_FOCUS``, and the active ``PolicyRegister.proactive_interrupt_threshold``
+    (in ``TENACITY`` mode, low-priority proactive interruptions are automatically suppressed).
     """
 
     def __init__(
@@ -256,6 +261,22 @@ class ProactiveUtteranceScheduler:
         self.event_queue: list[ProactiveEvent] = []
         self.webrtc_outbox: list[dict[str, Any]] = []
         self.deferred_queue: list[ProactiveEvent] = []
+        self.proactive_interrupt_threshold: float = 0.60
+        self.appraisal_regime: str = "steady"
+
+    def apply_policy_register(self, policy_register: Any) -> None:
+        """Synchronize active ``PolicyRegister.proactive_interrupt_threshold`` and ``AppraisalRegime``."""
+        if policy_register is None:
+            return
+        thr = float(getattr(policy_register, "proactive_interrupt_threshold", self.proactive_interrupt_threshold))
+        self.proactive_interrupt_threshold = max(0.0, min(1.0, thr))
+        reg = getattr(policy_register, "regime", self.appraisal_regime)
+        self.appraisal_regime = str(getattr(reg, "value", reg)).lower()
+
+    def set_appraisal_policy(self, *, threshold: float, regime: str = "steady") -> None:
+        """Explicitly set proactive interrupt threshold and appraisal regime name."""
+        self.proactive_interrupt_threshold = max(0.0, min(1.0, float(threshold)))
+        self.appraisal_regime = str(getattr(regime, "value", regime)).lower()
 
     def set_focus_state(self, state: UserFocusState) -> list[ProactiveEvent]:
         """Update user focus state; flushing deferred insights when focus returns to AVAILABLE."""
@@ -270,6 +291,27 @@ class ProactiveUtteranceScheduler:
                 flushed.append(ev)
             self._last_proactive_ts = now
         return flushed
+
+    def evaluate_proactive_interrupt(
+        self,
+        *,
+        priority: float,
+        candidate_text: str,
+        risk_score: float = 0.0,
+        provenance: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> tuple[UtteranceDecision, ProactiveEvent | None]:
+        """Evaluate a proactive interrupt against active ``proactive_interrupt_threshold`` & regime."""
+        pri = max(0.0, min(1.0, float(priority)))
+        return self.consider(
+            candidate_text=candidate_text,
+            risk_score=risk_score,
+            verified_milestone=True,
+            surprise_score=pri,
+            provenance=provenance or f"proactive:{self.appraisal_regime}",
+            metadata=metadata,
+            priority=pri,
+        )
 
     def consider(
         self,
@@ -286,6 +328,7 @@ class ProactiveUtteranceScheduler:
         provenance: str = "",
         anchor_ids: tuple[str, ...] = (),
         metadata: dict[str, Any] | None = None,
+        priority: float | None = None,
     ) -> tuple[UtteranceDecision, ProactiveEvent | None]:
         """Evaluate a candidate event and emit, defer, or suppress it."""
         dec = self.gate.evaluate(
@@ -319,6 +362,40 @@ class ProactiveUtteranceScheduler:
         )
 
         if not is_urgent:
+            if priority is not None:
+                eff_priority = max(0.0, min(1.0, float(priority)))
+                if eff_priority < self.proactive_interrupt_threshold:
+                    self.deferred_queue.append(ev)
+                    return (
+                        UtteranceDecision(
+                            should_speak=False,
+                            trigger=dec.trigger,
+                            utterance=dec.utterance,
+                            reason=f"suppressed_by_appraisal_regime:{self.appraisal_regime}",
+                            suppressed_chatter=dec.suppressed_chatter,
+                            deferred=True,
+                            surprise_score=dec.surprise_score,
+                            provenance=dec.provenance,
+                        ),
+                        None,
+                    )
+            elif self.appraisal_regime == "tenacity":
+                eff_priority = max(float(surprise_score), float(risk_score))
+                if eff_priority < self.proactive_interrupt_threshold:
+                    self.deferred_queue.append(ev)
+                    return (
+                        UtteranceDecision(
+                            should_speak=False,
+                            trigger=dec.trigger,
+                            utterance=dec.utterance,
+                            reason="suppressed_by_appraisal_regime:tenacity",
+                            suppressed_chatter=dec.suppressed_chatter,
+                            deferred=True,
+                            surprise_score=dec.surprise_score,
+                            provenance=dec.provenance,
+                        ),
+                        None,
+                    )
             if self.focus_state is UserFocusState.DEEP_FOCUS:
                 self.deferred_queue.append(ev)
                 return (

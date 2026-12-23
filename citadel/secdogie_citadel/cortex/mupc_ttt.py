@@ -198,12 +198,32 @@ class MuPCNetwork:
         neg_x: np.ndarray | None = None,
         ff_weight: float = 0.15,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> float:
         """One backprop-free muPC local equilibrium + local Hebbian fast-weight update step."""
-        from .provenance import EpistemicOrigin, require_local_verified_origin
+        from .provenance import (
+            EpistemicOrigin,
+            enforce_epistemic_write_barrier,
+            require_local_verified_origin,
+        )
 
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is EpistemicOrigin.USER_CLAIM
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "ttt_fast_weights",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
         require_local_verified_origin(
-            EpistemicOrigin(int(origin)),
+            resolved,
             context="MuPCNetwork.infer_and_update_local",
         )
         acts = self.forward(x, use_fast=True)
@@ -271,12 +291,32 @@ class AgenticTTTEngine:
         regression_gate: Callable[[MuPCNetwork], bool] | None = None,
         force: bool = False,
         origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> TTTAdaptationReport:
         """Adapt 1.58-bit fast weights on an unseen task episode, committing ONLY if verified."""
-        from .provenance import EpistemicOrigin, require_local_verified_origin
+        from .provenance import (
+            EpistemicOrigin,
+            enforce_epistemic_write_barrier,
+            require_local_verified_origin,
+        )
 
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is EpistemicOrigin.USER_CLAIM
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "ttt_fast_weights",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
         require_local_verified_origin(
-            EpistemicOrigin(int(origin)),
+            resolved,
             context="AgenticTTTEngine.adapt_episode",
         )
         t0 = time.perf_counter()
