@@ -264,7 +264,7 @@ class EpistemicJudgmentGate:
             return bool(att.verify(self.identity_or_seed))
         return len(att.mac_128) == 16
 
-    def evaluate(self, evidence: DDMEvidenceInput) -> DDMJudgmentResult:
+    def evaluate(self, evidence: DDMEvidenceInput, *, gain_field: Any = None) -> DDMJudgmentResult:
         """Run deterministic zero-noise DDM integration and return a four-way epistemic verdict."""
         try:
             origin = EpistemicOrigin(int(evidence.origin))
@@ -279,13 +279,21 @@ class EpistemicJudgmentGate:
 
         att_valid = self._attestation_is_valid(evidence, origin)
 
+        # Coupled affective gain field smoothly raises caution under negative valence / invariant tension / social pressure
+        affect_caution_delta = (
+            float(getattr(gain_field, "verification_caution_delta", 0.0))
+            if gain_field is not None
+            else 0.0
+        )
+
         # Extraordinary claims and unverified origins widen the DDM caution boundary
         caution_boundary = _clamp(
             self.base_boundary
             + self.extremity_caution_gain * extremity
-            + (0.0 if att_valid else self.unverified_boundary_surcharge),
+            + (0.0 if att_valid else self.unverified_boundary_surcharge)
+            + affect_caution_delta,
             0.20,
-            1.25,
+            1.40,
         )
 
         # Deterministic drift rate v: verified evidence pulls up; conflict & unverified extremity pull down

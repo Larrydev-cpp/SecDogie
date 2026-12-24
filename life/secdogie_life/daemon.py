@@ -46,6 +46,7 @@ from secdogie_citadel.cortex import (
     ConsciousnessRole,
     DiscoverySeed,
     DiscoveryTickReport,
+    DynamicCoordinateManifold,
     DynamicSocraticArcGate,
     EpistemicOrigin,
     EpistemicWriteBarrier,
@@ -90,11 +91,16 @@ from secdogie_citadel.mind import (
     BeliefEngine,
     BroadcastCandidate,
     BroadcastEvent,
+    CognitiveGainField,
+    CoupledAffectiveField,
+    CoupledAffectiveSnapshot,
     DDMEvidenceInput,
     DDMJudgmentResult,
     EpistemicJudgmentGate,
+    InternalAffectObservation,
     LaneKind,
     LaneRoutingDecision,
+    OtherBehaviorObservation,
     PolicyRegister,
     PropositionKind,
     SleepAbstractionReport,
@@ -434,7 +440,7 @@ class LifeDaemon:
         self._hippocampus_broadcast_receipts: int = 0
         self.last_broadcast: BroadcastEvent | None = None
         self.last_abstention: AbstentionDecision | None = None
-        # PR-8 Affective-Social Appraisal & Epistemic Judgment Kernel
+        # PR-8 / PR-9 Affective-Social Appraisal, Dynamic Coordinate Manifold & Coupled Affective Field
         self.epistemic_gate = EpistemicJudgmentGate(
             write_barrier=self.write_barrier,
             identity_or_seed=self.identity,
@@ -444,10 +450,14 @@ class LifeDaemon:
             epistemic_gate=self.epistemic_gate,
             appraisal_engine=self.appraisal_engine,
         )
+        self.dynamic_manifold = DynamicCoordinateManifold(dim=self.cortex.dim)
+        self.affective_field = CoupledAffectiveField()
         self.last_lane_decision: LaneRoutingDecision | None = None
         self.last_ddm_judgment: DDMJudgmentResult | None = None
         self.last_appraisal_state: AffectiveAppraisalState | None = None
         self.last_policy_register: PolicyRegister | None = None
+        self.last_affective_snapshot: CoupledAffectiveSnapshot | None = None
+        self.last_gain_field: CognitiveGainField | None = None
         self.last_foreground_context: dict[str, object] = {}
         self.genesis: GenesisBootstrapper | None = None
         self.local_api: LocalLifeBridge | None = None
@@ -1861,6 +1871,8 @@ class LifeDaemon:
         appraisal_open_goals_norm: float | None = None,
         appraisal_pass_rate: float | None = None,
         proactive_priority: float | None = None,
+        other_behavior: OtherBehaviorObservation | None = None,
+        invariant_tension: float = 0.0,
     ) -> MicroCycleReport:
         """Advance one continuous micro-cycle of consciousness (Task / DMN / Synthetic Sleep)."""
         with self._lock:
@@ -1883,6 +1895,8 @@ class LifeDaemon:
                 appraisal_open_goals_norm=appraisal_open_goals_norm,
                 appraisal_pass_rate=appraisal_pass_rate,
                 proactive_priority=proactive_priority,
+                other_behavior=other_behavior,
+                invariant_tension=invariant_tension,
             )
 
     def _tick_unlocked(
@@ -1906,6 +1920,8 @@ class LifeDaemon:
         appraisal_open_goals_norm: float | None = None,
         appraisal_pass_rate: float | None = None,
         proactive_priority: float | None = None,
+        other_behavior: OtherBehaviorObservation | None = None,
+        invariant_tension: float = 0.0,
     ) -> MicroCycleReport:
         t0 = time.perf_counter()
         self.cycle_count += 1
@@ -1924,7 +1940,7 @@ class LifeDaemon:
         res_rep: ResearchCampaignReport | None = None
         primary_disc = None
 
-        # PR-8 Step 1: ContextLaneRouter (16,384-D orthogonal deviation + Page CUSUM)
+        # PR-8 / PR-9 Step 1: Prior-Conditioned Pragmatic Decoding + ContextLaneRouter (16,384-D)
         lane_decision: LaneRoutingDecision | None = None
         lane_vec_16k: np.ndarray | None = None
         if sensory_vec_16k is not None:
@@ -1945,16 +1961,65 @@ class LifeDaemon:
             lane_decision is not None and lane_decision.target_kind is LaneKind.AMBIENT_FAST_LANE
         )
 
-        # PR-8 Step 2: EpistemicJudgmentGate (DDM anti-sycophancy & open-goal preservation)
+        # PR-9 Step 2: Decoupled Dual-Track Dual-Timescale Continuous Affective Gain Field
+        pre_err = float(appraisal_error) if appraisal_error is not None else 0.0
+        pre_load = (
+            float(appraisal_open_goals_norm)
+            if appraisal_open_goals_norm is not None
+            else min(1.0, (len(self.pending_goals) + len(self.working_memory.open_goal_buffer)) / 5.0)
+        )
+        pre_pass = float(appraisal_pass_rate) if appraisal_pass_rate is not None else 0.75
+        eff_tension = max(
+            float(invariant_tension),
+            float(ddm_input.axiom_conflict_score) if ddm_input is not None else 0.0,
+        )
+        eff_other_obs = (
+            other_behavior
+            if other_behavior is not None
+            else OtherBehaviorObservation(
+                input_deviation=float(lane_decision.orthogonal_deviation) if lane_decision is not None else 0.0,
+                claim_pressure=(
+                    float(ddm_input.claim_extremity)
+                    if (ddm_input is not None and ddm_input.origin is EpistemicOrigin.USER_CLAIM)
+                    else 0.0
+                ),
+            )
+        )
+        aff_snap = self.affective_field.step(
+            InternalAffectObservation(
+                error_level=pre_err,
+                invariant_tension=eff_tension,
+                cognitive_load=pre_load,
+                pass_rate=pre_pass,
+                novelty=min(1.0, max(0.0, eff_surprise)),
+            ),
+            eff_other_obs,
+        )
+        self.last_affective_snapshot = aff_snap
+        gain_field = aff_snap.gain_field
+        self.last_gain_field = gain_field
+
+        # Update DynamicCoordinateManifold low-rank metric M(t) from active TASK_LANE focus + affective gain
+        active_task_c = self.working_memory.lane_router.active_task_lane.centroid_vec
+        if active_task_c is not None:
+            focus_d = (
+                active_task_c
+                if active_task_c.size == self.dynamic_manifold.dim
+                else project_16k_to_d(active_task_c, dim=self.dynamic_manifold.dim)
+            )
+            self.dynamic_manifold.set_focus_metric([focus_d], focus_gain=gain_field.metric_focus_gain)
+
+        # PR-8 / PR-9 Step 3: EpistemicJudgmentGate modulated by CognitiveGainField
         ddm_res: DDMJudgmentResult | None = None
         if ddm_input is not None:
-            ddm_res = self.epistemic_gate.evaluate(ddm_input)
+            ddm_res = self.epistemic_gate.evaluate(ddm_input, gain_field=gain_field)
         elif human_called:
             ddm_res = self.epistemic_gate.evaluate(
                 DDMEvidenceInput(
                     origin=EpistemicOrigin.USER_CLAIM,
                     claim_hash=canonical_claim_hash(human_input),
-                )
+                ),
+                gain_field=gain_field,
             )
         if ddm_res is not None:
             self.last_ddm_judgment = ddm_res
@@ -2068,11 +2133,13 @@ class LifeDaemon:
             # SYNTHETIC SLEEP: offline memory consolidation + DreamCoder Abstraction Sleep + Platt calibration
             from_sleep = True
             self.sleep_cycles += 1
-            # PR-8: Reclaim expired AMBIENT_FAST_LANE entries, stale USER_CLAIM buffers, and consolidate traits
+            # PR-8 / PR-9: Reclaim expired AMBIENT_FAST_LANE entries, stale USER_CLAIM buffers,
+            # consolidate traits, and damp DynamicCoordinateManifold particle velocities
             self.working_memory.lane_router.prune_expired_ambient(self.cycle_count)
             self.working_memory.prune_unverified_claims(self.cycle_count)
             self.anchor_store.prune_unverified_candidates(current_tick=self.cycle_count)
             self.working_memory.other_trait_map.consolidate_sleep()
+            self.dynamic_manifold.sleep_relax_velocities()
             sensory = (
                 sensory_override
                 if sensory_override is not None

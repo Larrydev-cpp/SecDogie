@@ -233,6 +233,9 @@ class ProductKeyMemoryLayer:
         self._by_concept: dict[str, MemorySlotRecord] = {}
         self._slow_trait_slots: dict[str, dict[str, Any]] = {}
         self.salience_policy: SalienceDecayPolicy = SalienceDecayPolicy()
+        from .dynamic_manifold import DynamicCoordinateManifold
+
+        self.manifold: DynamicCoordinateManifold = DynamicCoordinateManifold(dim=self.key_dim)
         self.writes_total: int = 0
         self.epochs_used: int = 1  # Strictly one-pass write invariant
 
@@ -274,6 +277,7 @@ class ProductKeyMemoryLayer:
         attestation=None,
         write_barrier=None,
         identity_or_seed=None,
+        tick: int = 0,
     ) -> MemorySlotRecord:
         """Write one key-value fact in a SINGLE pass (5-in-1 ternary packed, zero backprop)."""
         from .provenance import (
@@ -330,6 +334,19 @@ class ProductKeyMemoryLayer:
             self._buckets[old.slot_id] = [r for r in old_b if r.concept_id != rec.concept_id]
         self._buckets.setdefault(primary_slot, []).append(rec)
         self._by_concept[rec.concept_id] = rec
+        # Synchronize verified coordinate particle into DynamicCoordinateManifold
+        if float(np.linalg.norm(k_arr)) > 1e-8:
+            self.manifold.insert_node(
+                rec.concept_id,
+                k_arr,
+                salience=float(salience),
+                tick=int(tick),
+                origin=resolved,
+                attestation=attestation,
+                write_barrier=write_barrier,
+                identity_or_seed=identity_or_seed,
+                metadata=rec.metadata,
+            )
         self.writes_total += 1
         return rec
 
@@ -345,6 +362,7 @@ class ProductKeyMemoryLayer:
         attestation=None,
         write_barrier=None,
         identity_or_seed=None,
+        tick: int = 0,
     ) -> MemorySlotRecord:
         """Convenience single-pass text-to-5-in-1-ternary KV write."""
         return self.write_once(
@@ -357,7 +375,101 @@ class ProductKeyMemoryLayer:
             attestation=attestation,
             write_barrier=write_barrier,
             identity_or_seed=identity_or_seed,
+            tick=tick,
         )
+
+    def query_dynamic(
+        self,
+        key_vec: np.ndarray,
+        *,
+        top_k: int = 5,
+        metric=None,
+        current_tick: int = 0,
+        gain_field=None,
+        arousal_gain: float | None = None,
+        associative_radius_scale: float | None = None,
+        sigma_penalty: float | None = None,
+    ):
+        """Query dynamic particle manifold under ``M(t)`` modulated by active ``CognitiveGainField``."""
+        eff_arousal = (
+            float(arousal_gain)
+            if arousal_gain is not None
+            else float(getattr(gain_field, "reconsolidation_window_gain", 1.0))
+        )
+        eff_radius = (
+            float(associative_radius_scale)
+            if associative_radius_scale is not None
+            else float(getattr(gain_field, "associative_radius_scale", 1.0))
+        )
+        eff_sigma_pen = (
+            float(sigma_penalty)
+            if sigma_penalty is not None
+            else float(getattr(gain_field, "sigma_penalty", 0.12))
+        )
+        return self.manifold.query(
+            key_vec,
+            top_k=top_k,
+            metric=metric,
+            current_tick=current_tick,
+            arousal_gain=eff_arousal,
+            associative_radius_scale=eff_radius,
+            sigma_penalty=eff_sigma_pen,
+        )
+
+    def reconsolidate_concept(
+        self,
+        concept_id: str,
+        feedback_vec: np.ndarray,
+        *,
+        current_tick: int,
+        origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
+        gain_field=None,
+        arousal_gain: float | None = None,
+        verified_match: bool = True,
+    ):
+        """Reconsolidate a recently recalled memory coordinate & refresh its 5-in-1 ternary bucket slot."""
+        eff_lr_gain = (
+            float(arousal_gain)
+            if arousal_gain is not None
+            else float(getattr(gain_field, "memory_lr_gain", 1.0))
+        )
+        res = self.manifold.reconsolidate(
+            concept_id,
+            feedback_vec,
+            current_tick=current_tick,
+            origin=origin,
+            attestation=attestation,
+            write_barrier=write_barrier,
+            identity_or_seed=identity_or_seed,
+            arousal_gain=eff_lr_gain,
+            verified_match=verified_match,
+        )
+        if res.updated and concept_id in self._by_concept:
+            node = self.manifold.get_node(concept_id)
+            old_rec = self._by_concept[concept_id]
+            if node is not None:
+                cands = self._candidate_slot_ids(node.position, probe_k=4)
+                new_slot = cands[0]
+                k_tern, k_scale = quantize_ternary_absmean(node.position)
+                new_rec = MemorySlotRecord(
+                    slot_id=new_slot,
+                    concept_id=old_rec.concept_id,
+                    packed_key=pack_ternary_5in1(k_tern),
+                    key_scale=float(k_scale),
+                    packed_value=old_rec.packed_value,
+                    value_scale=old_rec.value_scale,
+                    salience=old_rec.salience,
+                    flags=old_rec.flags,
+                    metadata=dict(old_rec.metadata),
+                )
+                old_b = self._buckets.get(old_rec.slot_id, [])
+                self._buckets[old_rec.slot_id] = [r for r in old_b if r.concept_id != old_rec.concept_id]
+                self._buckets.setdefault(new_slot, []).append(new_rec)
+                self._by_concept[old_rec.concept_id] = new_rec
+        return res
 
     def write_slow_trait_slot(self, trait_key: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Store a local-private slow trait profile strictly stamped with ``taint_local_private=1`` (R5)."""

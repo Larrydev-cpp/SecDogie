@@ -1115,8 +1115,12 @@ class WorkingMemory:
         self._broadcast_history: list[BroadcastEvent] = []
         self.broadcast_count: int = 0
         self._default_bg_gate: Any = None
-        # PR-8 Affective-Social Appraisal & Orthogonal Context Lanes
+        # PR-8 / PR-9 Affective-Social Appraisal, Orthogonal Context Lanes & Persona Subspace
+        from .persona_subspace import DecodedInputResult, PersonaSubspaceMemory
+
         self.other_trait_map: OtherTraitMap = OtherTraitMap()
+        self.persona_subspace: PersonaSubspaceMemory = PersonaSubspaceMemory()
+        self.last_decoded_input: DecodedInputResult | None = None
         self.lane_router: ContextLaneRouter = ContextLaneRouter(ambient_ttl_ticks=ambient_ttl_ticks)
         self.unverified_claim_buffer: list[dict[str, Any]] = []
         self.open_goal_buffer: list[dict[str, Any]] = []
@@ -1594,10 +1598,21 @@ class WorkingMemory:
         origin: EpistemicOrigin = EpistemicOrigin.LOCAL_VERIFIED,
         trait_observation: Mapping[str, float] | None = None,
         metadata: dict[str, Any] | None = None,
+        apply_persona_decode: bool = True,
     ) -> LaneRoutingDecision:
-        """Route one 16,384-D vector into TASK_LANE vs AMBIENT_FAST_LANE and gate slow trait updates."""
+        """Calibrate input via context-conditioned ``PersonaSubspaceMemory`` then route into context lanes."""
+        eff_vec = vec_16k
+        active_centroid = self.lane_router.active_task_lane.centroid_vec
+        if apply_persona_decode and len(self.persona_subspace) > 0 and active_centroid is not None:
+            decoded = self.persona_subspace.decode_input(vec_16k, context_coord=active_centroid)
+            self.last_decoded_input = decoded
+            if decoded.applied_gain > 0.0 and decoded.calibrated_vec.size > 0:
+                eff_vec = decoded.calibrated_vec
+        else:
+            self.last_decoded_input = None
+
         decision = self.lane_router.route(
-            vec_16k,
+            eff_vec,
             content=content,
             tick=tick,
             origin=origin,

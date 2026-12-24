@@ -304,14 +304,31 @@ def run_vte(
     budget_ms: float = VTE_DEFAULT_BUDGET_MS,
     trigger_reasons: tuple[str, ...] = ("vte",),
     check_cortex_steps: bool = True,
+    gain_field=None,
 ) -> VTEResult:
     """Execute bounded 3–6 step VTE forward search with mandatory safety pruning at every node."""
     from ..action_gate import REJECT, GateContext, gate
 
     started = time.monotonic()
     eff_budget_ms = max(VTE_MIN_BUDGET_MS, min(VTE_MAX_BUDGET_MS, float(budget_ms)))
+    breadth_scale = (
+        max(0.35, min(1.60, float(getattr(gain_field, "counterfactual_breadth_scale", 1.0))))
+        if gain_field is not None
+        else 1.0
+    )
+    caution_delta = (
+        max(-0.05, min(0.35, float(getattr(gain_field, "verification_caution_delta", 0.0))))
+        if gain_field is not None
+        else 0.0
+    )
     eff_min_depth = max(1, min(VTE_MAX_DEPTH, int(min_depth)))
-    eff_max_depth = max(eff_min_depth, min(VTE_MAX_DEPTH, int(max_depth)))
+    raw_max_depth = max(eff_min_depth, min(VTE_MAX_DEPTH, int(max_depth)))
+    if gain_field is not None:
+        scaled_depth = int(round(float(raw_max_depth) * breadth_scale))
+        eff_max_depth = max(1, min(VTE_MAX_DEPTH, scaled_depth))
+        eff_min_depth = min(eff_min_depth, eff_max_depth)
+    else:
+        eff_max_depth = raw_max_depth
     deadline = started + eff_budget_ms / 1000.0
 
     base_graph = world_graph if world_graph is not None else CausalWorldGraph()
@@ -417,7 +434,8 @@ def run_vte(
                     reason_parts.append(f"cortex:dissuade({c_because})")
 
         new_path = path + (step.label or step.action_primitive,)
-        new_u = cum_u + float(step.utility_hint) - 0.1 * float(sim.risk)
+        risk_weight = 0.10 + max(0.0, caution_delta)
+        new_u = cum_u + float(step.utility_hint) - risk_weight * float(sim.risk)
 
         if step_pruned:
             pruned_branches += 1
@@ -476,6 +494,10 @@ def run_vte(
             title=title,
         )
 
+    if gain_field is not None and plans_to_run and breadth_scale < 1.0:
+        max_plans = max(1, int(round(len(plans_to_run) * breadth_scale)))
+        plans_to_run = plans_to_run[:max_plans]
+
     purpose = title or "vte_plan"
 
     if plans_to_run:
@@ -516,6 +538,11 @@ def run_vte(
     # Mode B: Search-tree expansion over an action pool (3–6 steps deep)
     if action_pool:
         pool = list(action_pool)
+        branch_cap = (
+            max(1, int(round(len(pool) * breadth_scale)))
+            if (gain_field is not None and breadth_scale < 1.0)
+            else len(pool)
+        )
 
         def _dfs(
             g_cur: CausalWorldGraph,
@@ -536,12 +563,16 @@ def run_vte(
                         best_chain = path
                 return
             expanded_any = False
+            explored_here = 0
             for i, step in enumerate(pool):
                 if i in used:
                     continue
+                if explored_here >= branch_cap:
+                    break
                 if time.monotonic() >= deadline and nodes_expanded >= eff_min_depth:
                     break
                 expanded_any = True
+                explored_here += 1
                 node, g_nxt, rec_nxt = _eval_step(g_cur, rec_cur, step, depth + 1, cum_u, path, purpose)
                 if node.pruned:
                     continue  # immediately prune unsafe intermediate/terminal branch!
