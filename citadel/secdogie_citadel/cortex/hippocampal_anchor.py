@@ -548,6 +548,20 @@ class AnchorRecallHit:
     external_ref: str = ""
 
 
+@dataclass(frozen=True)
+class UnverifiedAnchorCandidate:
+    """Non-empirical candidate record tagged with ``EpistemicOrigin.USER_CLAIM`` (never in 30B verified slab)."""
+
+    candidate_id: str
+    text: str
+    origin: int
+    rvq_codes: tuple[int, ...]
+    created_tick: int = 0
+    ttl_ticks: int = 24
+    external_ref: str = ""
+    taint_local_private: int = 0
+
+
 class HippocampalAnchorStore:
     """Contiguous 30-bytes-per-record long-term memory slab with non-destructive cortical recall.
 
@@ -566,6 +580,8 @@ class HippocampalAnchorStore:
         self._cortical_concepts: list[tuple[str, frozenset[str], np.ndarray]] = []
         # Out-of-band content-addressed attachment refs (optional, zero bytes inside 30B anchor)
         self._external_refs: dict[str, str] = {}
+        # Non-empirical pending candidate index (strictly separate from 30B verified slab)
+        self._unverified_candidates: list[UnverifiedAnchorCandidate] = []
 
     def __len__(self) -> int:
         return len(self._slab) // ANCHOR_SIZE_BYTES
@@ -573,6 +589,10 @@ class HippocampalAnchorStore:
     @property
     def slab_bytes(self) -> int:
         return len(self._slab)
+
+    @property
+    def unverified_candidates(self) -> tuple[UnverifiedAnchorCandidate, ...]:
+        return tuple(self._unverified_candidates)
 
     def register_cortical_concept(self, proposition: str) -> None:
         """Index a cortical proposition/motif so 30 B anchors can generatively reconstruct meaning."""
@@ -609,8 +629,32 @@ class HippocampalAnchorStore:
         anchor: HippocampalAnchor,
         *,
         external_ref: str = "",
+        origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> int:
-        """Append one verified 30-byte anchor to the contiguous slab; returns slot index."""
+        """Append one verified 30-byte anchor to the contiguous slab; returns slot index.
+
+        Rejects ``EpistemicOrigin.USER_CLAIM`` (and any non-``LOCAL_VERIFIED`` origin) fail-closed
+        via ``enforce_epistemic_write_barrier`` so unverified claims never enter the 30B verified slab.
+        """
+        from .provenance import EpistemicOrigin, enforce_epistemic_write_barrier
+
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is not EpistemicOrigin.LOCAL_VERIFIED
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "hippocampal_verified_anchor",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
+
         raw = anchor.to_bytes()
         assert len(raw) == ANCHOR_SIZE_BYTES
         slot = len(self)
@@ -635,8 +679,28 @@ class HippocampalAnchorStore:
         parent_tag: int = 0,
         snapshot_ver: int = 1,
         external_ref: str = "",
+        origin: int = 0,
+        attestation=None,
+        write_barrier=None,
+        identity_or_seed=None,
     ) -> tuple[int, HippocampalAnchor]:
         """Compress an article/episode into a 30-byte anchor indexing active cortical circuits."""
+        from .provenance import EpistemicOrigin, enforce_epistemic_write_barrier
+
+        resolved = EpistemicOrigin(int(origin))
+        if (
+            resolved is not EpistemicOrigin.LOCAL_VERIFIED
+            or attestation is not None
+            or write_barrier is not None
+        ):
+            enforce_epistemic_write_barrier(
+                resolved,
+                "hippocampal_verified_anchor",
+                attestation=attestation,
+                identity_or_seed=identity_or_seed,
+                write_barrier=write_barrier,
+            )
+
         boost = self._cortical_activation_for_text(text)
         anchor = self.quantizer.encode_text(
             text,
@@ -649,8 +713,95 @@ class HippocampalAnchorStore:
             snapshot_ver=snapshot_ver,
             cortical_boost=boost,
         )
-        slot = self.append_anchor(anchor, external_ref=external_ref)
+        slot = self.append_anchor(
+            anchor,
+            external_ref=external_ref,
+            origin=resolved,
+            attestation=attestation,
+            write_barrier=write_barrier,
+            identity_or_seed=identity_or_seed,
+        )
         return slot, anchor
+
+    def record_user_claim_candidate(
+        self,
+        text: str,
+        *,
+        tick: int = 0,
+        ttl_ticks: int = 24,
+        external_ref: str = "",
+        origin: int = 4,
+    ) -> UnverifiedAnchorCandidate:
+        """Record an unverified user claim into the isolated non-empirical candidate index.
+
+        Never writes to the 30-byte verified slab; carries explicit ``EpistemicOrigin.USER_CLAIM``.
+        """
+        from .provenance import EpistemicOrigin, canonical_claim_hash, enforce_epistemic_write_barrier
+
+        resolved = EpistemicOrigin(int(origin))
+        enforce_epistemic_write_barrier(resolved, "user_claim_candidate_index")
+        anc_tmp = self.quantizer.encode_text(text, modality=MODALITY_EPISODE, confidence=2, consolidation=0)
+        cand = UnverifiedAnchorCandidate(
+            candidate_id=canonical_claim_hash({"text": text, "tick": int(tick)})[:16],
+            text=str(text),
+            origin=int(resolved),
+            rvq_codes=anc_tmp.rvq_codes,
+            created_tick=int(tick),
+            ttl_ticks=max(1, int(ttl_ticks)),
+            external_ref=str(external_ref),
+        )
+        self._unverified_candidates.append(cand)
+        return cand
+
+    def promote_candidate(
+        self,
+        candidate_id: str,
+        *,
+        attestation,
+        write_barrier=None,
+        identity_or_seed=None,
+        hlc_tick: int = 0,
+    ) -> tuple[int, HippocampalAnchor]:
+        """Promote a pending ``USER_CLAIM`` candidate into the 30B verified slab ONLY with valid attestation."""
+        from .provenance import EpistemicOrigin, enforce_epistemic_write_barrier
+
+        idx = next((i for i, c in enumerate(self._unverified_candidates) if c.candidate_id == candidate_id), None)
+        if idx is None:
+            raise KeyError(f"unverified candidate not found: {candidate_id}")
+        cand = self._unverified_candidates[idx]
+        enforce_epistemic_write_barrier(
+            EpistemicOrigin.LOCAL_VERIFIED,
+            "hippocampal_verified_anchor",
+            attestation=attestation,
+            identity_or_seed=identity_or_seed,
+            write_barrier=write_barrier,
+        )
+        slot, anchor = self.remember_text(
+            cand.text,
+            modality=MODALITY_EPISODE,
+            confidence=13,
+            consolidation=2,
+            hlc_tick=hlc_tick,
+            external_ref=cand.external_ref,
+            origin=EpistemicOrigin.LOCAL_VERIFIED,
+            attestation=attestation,
+            write_barrier=write_barrier,
+            identity_or_seed=identity_or_seed,
+        )
+        self._unverified_candidates.pop(idx)
+        return slot, anchor
+
+    def prune_unverified_candidates(self, *, current_tick: int, default_ttl_ticks: int = 24) -> int:
+        """Reclaim expired unpromoted ``USER_CLAIM`` candidates during Synthetic Sleep."""
+        before = len(self._unverified_candidates)
+        cur = int(current_tick)
+        kept = [
+            c
+            for c in self._unverified_candidates
+            if (cur - int(c.created_tick)) < max(1, int(c.ttl_ticks or default_ttl_ticks))
+        ]
+        self._unverified_candidates = kept
+        return before - len(kept)
 
     def get_anchor(self, slot_index: int) -> HippocampalAnchor:
         off = int(slot_index) * ANCHOR_SIZE_BYTES
@@ -742,6 +893,7 @@ __all__ = [
     "HippocampalAnchor",
     "HippocampalAnchorStore",
     "RVQ16KQuantizer",
+    "UnverifiedAnchorCandidate",
     "crc16_ccitt",
     "load_canonical_basis",
     "pack_causal_epoch_6b",

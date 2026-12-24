@@ -40,6 +40,7 @@ import struct
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 try:
@@ -47,7 +48,7 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
-from ..cortex.provenance import EpistemicOrigin
+from ..cortex.provenance import TAINT_LOCAL_PRIVATE, EpistemicOrigin
 from ..cortex.sememe_vsa import (
     _POPCNT_NP,
     DIM,
@@ -523,6 +524,557 @@ class BroadcastEvent:
     cortical_delta_norm: float = 0.0
 
 
+# ---------------------------------------------------------------------------
+# PR-8 Module B: Slow OtherTraitMap & 16,384-D Orthogonal Context Lane Router
+# ---------------------------------------------------------------------------
+
+DEFAULT_AMBIENT_TTL_TICKS = 12
+DEFAULT_UNVERIFIED_CLAIM_TTL_TICKS = 24
+
+
+def _unit_vec_f32(vec: Any) -> np.ndarray | None:
+    if np is None or vec is None:
+        return None
+    arr = np.asarray(vec, dtype=np.float32).ravel()
+    if arr.size == 0:
+        return None
+    if not bool(np.all(np.isfinite(arr))):
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-8:
+        return None
+    return (arr / norm).astype(np.float32)
+
+
+def _clamp01(x: float) -> float:
+    v = float(x)
+    if v < 0.0:
+        return 0.0
+    if v > 1.0:
+        return 1.0
+    return v
+
+
+@dataclass
+class OtherTraitMap:
+    """Slow, local-private interaction partner trait profile (PBWM closed-gate default, R5).
+
+    Decouples stable partner preferences from transient turn-by-turn banter:
+    - Default ``g_gate == 0.0`` leaves all 4 slow traits strictly invariant (``delta == 0.0``).
+    - Always carries ``taint_local_private = 1`` and ``taint_flags |= TAINT_LOCAL_PRIVATE``
+      so any egress attempt is fail-closed blocked (``DENY_EGRESS``).
+    """
+
+    directness_pref: float = 0.50
+    rigor_pref: float = 0.50
+    abstraction_pref: float = 0.50
+    autonomy_pref: float = 0.50
+    taint_local_private: int = 1
+    taint_flags: int = TAINT_LOCAL_PRIVATE
+    update_count: int = 0
+    _pending_verified_obs: list[dict[str, float]] = field(default_factory=list, repr=False)
+
+    def __post_init__(self) -> None:
+        self.directness_pref = _clamp01(self.directness_pref)
+        self.rigor_pref = _clamp01(self.rigor_pref)
+        self.abstraction_pref = _clamp01(self.abstraction_pref)
+        self.autonomy_pref = _clamp01(self.autonomy_pref)
+        if int(self.taint_local_private) != 1:
+            raise ValueError("OtherTraitMap.taint_local_private must remain 1 (Red Line R5)")
+        self.taint_local_private = 1
+        self.taint_flags = int(self.taint_flags) | TAINT_LOCAL_PRIVATE
+
+    def snapshot(self) -> tuple[float, float, float, float]:
+        return (
+            float(self.directness_pref),
+            float(self.rigor_pref),
+            float(self.abstraction_pref),
+            float(self.autonomy_pref),
+        )
+
+    def update(
+        self,
+        observation: Mapping[str, float],
+        *,
+        g_gate: float = 0.0,
+        lr: float = 0.08,
+        verified: bool = True,
+    ) -> bool:
+        """PBWM closed-gate slow EMA update: returns False with exact 0.0 mutation when ``g_gate <= 0``."""
+        gate = max(0.0, min(1.0, float(g_gate)))
+        if gate <= 0.0 or not verified or not observation:
+            return False
+        eff_lr = min(0.15, max(0.0, float(lr)) * gate)
+        if eff_lr <= 0.0:
+            return False
+        changed = False
+        for field_name in ("directness_pref", "rigor_pref", "abstraction_pref", "autonomy_pref"):
+            if field_name in observation:
+                cur = float(getattr(self, field_name))
+                target = _clamp01(float(observation[field_name]))
+                nxt = _clamp01(cur + eff_lr * (target - cur))
+                setattr(self, field_name, nxt)
+                changed = True
+        if changed:
+            self.update_count += 1
+        return changed
+
+    def queue_verified_observation(self, observation: Mapping[str, float]) -> None:
+        """Queue a verified trait observation for steady-state consolidation during Synthetic Sleep."""
+        cleaned: dict[str, float] = {}
+        for field_name in ("directness_pref", "rigor_pref", "abstraction_pref", "autonomy_pref"):
+            if field_name in observation:
+                cleaned[field_name] = _clamp01(float(observation[field_name]))
+        if cleaned:
+            self._pending_verified_obs.append(cleaned)
+
+    def consolidate_sleep(self, *, min_observations: int = 2, lr: float = 0.06) -> int:
+        """Apply multi-observation steady-state consolidation during Synthetic Sleep."""
+        if len(self._pending_verified_obs) < max(1, int(min_observations)):
+            return 0
+        count = len(self._pending_verified_obs)
+        agg: dict[str, list[float]] = {}
+        for obs in self._pending_verified_obs:
+            for k, v in obs.items():
+                agg.setdefault(k, []).append(v)
+        mean_obs = {k: sum(vs) / float(len(vs)) for k, vs in agg.items() if vs}
+        self._pending_verified_obs.clear()
+        if mean_obs:
+            self.update(mean_obs, g_gate=1.0, lr=lr, verified=True)
+            return count
+        return 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "directness_pref": round(float(self.directness_pref), 6),
+            "rigor_pref": round(float(self.rigor_pref), 6),
+            "abstraction_pref": round(float(self.abstraction_pref), 6),
+            "autonomy_pref": round(float(self.autonomy_pref), 6),
+            "taint_local_private": 1,
+            "taint_flags": int(self.taint_flags) | TAINT_LOCAL_PRIVATE,
+            "update_count": int(self.update_count),
+        }
+
+
+class LaneKind(str, Enum):
+    """Physically separated working-memory context lanes preventing recency drift from banter."""
+
+    TASK_LANE = "task_lane"
+    AMBIENT_FAST_LANE = "ambient_fast_lane"
+
+
+@dataclass(frozen=True)
+class ContextLaneEntry:
+    """One turn stored inside an isolated ``ContextLane``."""
+
+    tick: int
+    content: str
+    origin: EpistemicOrigin
+    lane_id: str
+    cosine_to_lane: float = 1.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ContextLane:
+    """Isolated vector-anchored context lane (either durable ``TASK_LANE`` or ephemeral ``AMBIENT_FAST_LANE``)."""
+
+    lane_id: str
+    kind: LaneKind
+    centroid_vec: Any = None
+    entries: list[ContextLaneEntry] = field(default_factory=list)
+    ttl_ticks: int = 0
+    created_tick: int = 0
+    last_tick: int = 0
+    sample_count: int = 0
+
+    def update_centroid(self, unit_vec: np.ndarray, *, alpha: float = 0.12) -> None:
+        if self.centroid_vec is None:
+            self.centroid_vec = unit_vec.copy()
+            self.sample_count = 1
+            return
+        a = max(0.01, min(0.50, float(alpha)))
+        blended = (1.0 - a) * self.centroid_vec + a * unit_vec
+        norm = float(np.linalg.norm(blended))
+        if norm > 1e-8:
+            self.centroid_vec = (blended / norm).astype(np.float32)
+        self.sample_count += 1
+
+
+@dataclass(frozen=True)
+class LaneRoutingDecision:
+    """Result of routing one 16,384-D input vector through ``ContextLaneRouter``."""
+
+    target_lane_id: str
+    target_kind: LaneKind
+    active_task_lane_id: str
+    cosine_to_task: float
+    orthogonal_deviation: float
+    cusum_stat: float
+    slow_track_g_gate: float
+    spawned_new_task_lane: bool = False
+    coherent_shift_streak: int = 0
+
+
+class ContextLaneRouter:
+    """Zero-regex 16,384-D orthogonal deviation + Page CUSUM context lane router.
+
+    - On-task vectors (cosine ``>= on_task_cosine_threshold`` to active ``TASK_LANE``) update
+      the active ``TASK_LANE`` centroid and keep ``slow_track_g_gate = 1.0``.
+    - Isolated or mutually incoherent off-task banter vectors route to ``AMBIENT_FAST_LANE``
+      with ``slow_track_g_gate = 0.0`` and ZERO mutation to ``TASK_LANE.centroid_vec``.
+    - Sustained, mutually coherent off-task shifts (``coherent_shift_streak >= shift_min_streak``
+      AND Page CUSUM ``>= cusum_shift_threshold``) spawn a fresh ``TASK_LANE_{k}`` while leaving
+      earlier ``TASK_LANE_*`` centroids completely intact.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_task_cosine_threshold: float = 0.45,
+        resume_cosine_threshold: float = 0.65,
+        cusum_slack: float = 0.35,
+        cusum_shift_threshold: float = 1.80,
+        shift_coherence_threshold: float = 0.60,
+        shift_min_streak: int = 4,
+        ambient_ttl_ticks: int = DEFAULT_AMBIENT_TTL_TICKS,
+        centroid_alpha: float = 0.12,
+    ) -> None:
+        self.on_task_cosine_threshold = float(on_task_cosine_threshold)
+        self.resume_cosine_threshold = float(resume_cosine_threshold)
+        self.cusum_slack = float(cusum_slack)
+        self.cusum_shift_threshold = float(cusum_shift_threshold)
+        self.shift_coherence_threshold = float(shift_coherence_threshold)
+        self.shift_min_streak = max(2, int(shift_min_streak))
+        self.ambient_ttl_ticks = max(1, int(ambient_ttl_ticks))
+        self.centroid_alpha = float(centroid_alpha)
+
+        self.task_lanes: dict[str, ContextLane] = {
+            "TASK_LANE_0": ContextLane(
+                lane_id="TASK_LANE_0",
+                kind=LaneKind.TASK_LANE,
+                ttl_ticks=0,
+            )
+        }
+        self.active_task_lane_id: str = "TASK_LANE_0"
+        self.ambient_lane = ContextLane(
+            lane_id="AMBIENT_FAST_LANE",
+            kind=LaneKind.AMBIENT_FAST_LANE,
+            ttl_ticks=self.ambient_ttl_ticks,
+        )
+        self._cusum_stat: float = 0.0
+        self._pending_shift_vecs: list[np.ndarray] = []
+        self._pending_shift_entries: list[ContextLaneEntry] = []
+        self._pending_shift_centroid: np.ndarray | None = None
+        self._next_task_idx: int = 1
+        self._last_tick: int = 0
+
+    @property
+    def active_task_lane(self) -> ContextLane:
+        return self.task_lanes[self.active_task_lane_id]
+
+    @property
+    def cusum_stat(self) -> float:
+        return float(self._cusum_stat)
+
+    def _reset_shift_state(self) -> None:
+        self._cusum_stat = 0.0
+        self._pending_shift_vecs.clear()
+        self._pending_shift_entries.clear()
+        self._pending_shift_centroid = None
+
+    def route(
+        self,
+        vec_16k: Any,
+        *,
+        content: str = "",
+        tick: int | None = None,
+        origin: EpistemicOrigin = EpistemicOrigin.LOCAL_VERIFIED,
+        metadata: dict[str, Any] | None = None,
+    ) -> LaneRoutingDecision:
+        """Route one normalized 16,384-D vector using orthogonal deviation + Page CUSUM."""
+        cur_tick = self._last_tick + 1 if tick is None else int(tick)
+        self._last_tick = cur_tick
+        u = _unit_vec_f32(vec_16k)
+        if u is None:
+            entry = ContextLaneEntry(
+                tick=cur_tick,
+                content=str(content),
+                origin=origin,
+                lane_id=self.ambient_lane.lane_id,
+                cosine_to_lane=0.0,
+                metadata=dict(metadata or {}),
+            )
+            self.ambient_lane.entries.append(entry)
+            self.ambient_lane.last_tick = cur_tick
+            return LaneRoutingDecision(
+                target_lane_id=self.ambient_lane.lane_id,
+                target_kind=LaneKind.AMBIENT_FAST_LANE,
+                active_task_lane_id=self.active_task_lane_id,
+                cosine_to_task=0.0,
+                orthogonal_deviation=1.0,
+                cusum_stat=round(self._cusum_stat, 6),
+                slow_track_g_gate=0.0,
+                spawned_new_task_lane=False,
+                coherent_shift_streak=len(self._pending_shift_vecs),
+            )
+
+        active_lane = self.task_lanes[self.active_task_lane_id]
+        # Bootstrap first task lane centroid on very first vector
+        if active_lane.centroid_vec is None:
+            active_lane.centroid_vec = u.copy()
+            active_lane.sample_count = 1
+            active_lane.created_tick = cur_tick
+            active_lane.last_tick = cur_tick
+            active_lane.entries.append(
+                ContextLaneEntry(
+                    tick=cur_tick,
+                    content=str(content),
+                    origin=origin,
+                    lane_id=active_lane.lane_id,
+                    cosine_to_lane=1.0,
+                    metadata=dict(metadata or {}),
+                )
+            )
+            self._reset_shift_state()
+            return LaneRoutingDecision(
+                target_lane_id=active_lane.lane_id,
+                target_kind=LaneKind.TASK_LANE,
+                active_task_lane_id=active_lane.lane_id,
+                cosine_to_task=1.0,
+                orthogonal_deviation=0.0,
+                cusum_stat=0.0,
+                slow_track_g_gate=1.0,
+                spawned_new_task_lane=False,
+                coherent_shift_streak=0,
+            )
+
+        # Handle dimension mismatch gracefully (fail-closed to ambient without corrupting task centroid)
+        if active_lane.centroid_vec.size != u.size:
+            self.ambient_lane.entries.append(
+                ContextLaneEntry(
+                    tick=cur_tick,
+                    content=str(content),
+                    origin=origin,
+                    lane_id=self.ambient_lane.lane_id,
+                    cosine_to_lane=0.0,
+                    metadata=dict(metadata or {}),
+                )
+            )
+            self.ambient_lane.last_tick = cur_tick
+            return LaneRoutingDecision(
+                target_lane_id=self.ambient_lane.lane_id,
+                target_kind=LaneKind.AMBIENT_FAST_LANE,
+                active_task_lane_id=active_lane.lane_id,
+                cosine_to_task=0.0,
+                orthogonal_deviation=1.0,
+                cusum_stat=round(self._cusum_stat, 6),
+                slow_track_g_gate=0.0,
+                spawned_new_task_lane=False,
+                coherent_shift_streak=len(self._pending_shift_vecs),
+            )
+
+        cos_active = float(np.dot(u, active_lane.centroid_vec))
+        cos_clamped = max(-1.0, min(1.0, cos_active))
+        orth_dev = math.sqrt(max(0.0, 1.0 - cos_clamped * cos_clamped))
+
+        # Case 1: On-task vector matching active TASK_LANE
+        if cos_active >= self.on_task_cosine_threshold:
+            active_lane.update_centroid(u, alpha=self.centroid_alpha)
+            active_lane.last_tick = cur_tick
+            active_lane.entries.append(
+                ContextLaneEntry(
+                    tick=cur_tick,
+                    content=str(content),
+                    origin=origin,
+                    lane_id=active_lane.lane_id,
+                    cosine_to_lane=round(cos_active, 6),
+                    metadata=dict(metadata or {}),
+                )
+            )
+            self._reset_shift_state()
+            return LaneRoutingDecision(
+                target_lane_id=active_lane.lane_id,
+                target_kind=LaneKind.TASK_LANE,
+                active_task_lane_id=active_lane.lane_id,
+                cosine_to_task=round(cos_active, 6),
+                orthogonal_deviation=round(orth_dev, 6),
+                cusum_stat=0.0,
+                slow_track_g_gate=1.0,
+                spawned_new_task_lane=False,
+                coherent_shift_streak=0,
+            )
+
+        # Case 2: Check whether vector explicitly returns to an existing parked TASK_LANE
+        best_other_id = ""
+        best_other_cos = -1.0
+        for lid, lane in self.task_lanes.items():
+            if lid == self.active_task_lane_id or lane.centroid_vec is None or lane.centroid_vec.size != u.size:
+                continue
+            c_other = float(np.dot(u, lane.centroid_vec))
+            if c_other > best_other_cos:
+                best_other_cos = c_other
+                best_other_id = lid
+        if best_other_id and best_other_cos >= self.resume_cosine_threshold:
+            resumed = self.task_lanes[best_other_id]
+            self.active_task_lane_id = best_other_id
+            resumed.update_centroid(u, alpha=self.centroid_alpha)
+            resumed.last_tick = cur_tick
+            resumed.entries.append(
+                ContextLaneEntry(
+                    tick=cur_tick,
+                    content=str(content),
+                    origin=origin,
+                    lane_id=resumed.lane_id,
+                    cosine_to_lane=round(best_other_cos, 6),
+                    metadata=dict(metadata or {}),
+                )
+            )
+            self._reset_shift_state()
+            resumed_dev = math.sqrt(max(0.0, 1.0 - min(1.0, best_other_cos * best_other_cos)))
+            return LaneRoutingDecision(
+                target_lane_id=resumed.lane_id,
+                target_kind=LaneKind.TASK_LANE,
+                active_task_lane_id=resumed.lane_id,
+                cosine_to_task=round(best_other_cos, 6),
+                orthogonal_deviation=round(resumed_dev, 6),
+                cusum_stat=0.0,
+                slow_track_g_gate=1.0,
+                spawned_new_task_lane=False,
+                coherent_shift_streak=0,
+            )
+
+        # Case 3: Off-task vector -> check inter-turn coherence & Page CUSUM over orthogonal deviation
+        inc = orth_dev - self.cusum_slack
+        pending_entry = ContextLaneEntry(
+            tick=cur_tick,
+            content=str(content),
+            origin=origin,
+            lane_id=self.ambient_lane.lane_id,
+            cosine_to_lane=round(cos_active, 6),
+            metadata=dict(metadata or {}),
+        )
+        if self._pending_shift_centroid is not None and self._pending_shift_centroid.size == u.size:
+            coh = float(np.dot(u, self._pending_shift_centroid))
+            if coh >= self.shift_coherence_threshold:
+                self._pending_shift_vecs.append(u)
+                self._pending_shift_entries.append(pending_entry)
+                mean_vec = np.mean(np.stack(self._pending_shift_vecs, axis=0), axis=0).astype(np.float32)
+                mn = float(np.linalg.norm(mean_vec))
+                self._pending_shift_centroid = (mean_vec / mn).astype(np.float32) if mn > 1e-8 else u.copy()
+                self._cusum_stat = max(0.0, self._cusum_stat + inc)
+            else:
+                # Incoherent / random banter -> reset sustained-shift accumulator (zero leakage to TASK_LANE)
+                self._pending_shift_vecs = [u]
+                self._pending_shift_entries = [pending_entry]
+                self._pending_shift_centroid = u.copy()
+                self._cusum_stat = max(0.0, inc)
+        else:
+            self._pending_shift_vecs = [u]
+            self._pending_shift_entries = [pending_entry]
+            self._pending_shift_centroid = u.copy()
+            self._cusum_stat = max(0.0, inc)
+
+        streak = len(self._pending_shift_vecs)
+        if streak >= self.shift_min_streak and self._cusum_stat >= self.cusum_shift_threshold:
+            # Sustained coherent topic shift -> spawn a brand new TASK_LANE while preserving TASK_LANE_0 intact!
+            new_id = f"TASK_LANE_{self._next_task_idx}"
+            self._next_task_idx += 1
+            new_centroid = (
+                self._pending_shift_centroid.copy()
+                if self._pending_shift_centroid is not None
+                else u.copy()
+            )
+            promoted_entries = [
+                ContextLaneEntry(
+                    tick=e.tick,
+                    content=e.content,
+                    origin=e.origin,
+                    lane_id=new_id,
+                    cosine_to_lane=1.0,
+                    metadata=dict(e.metadata),
+                )
+                for e in self._pending_shift_entries
+            ]
+            # Remove promoted shift turns from ambient_lane so foreground/ambient stay cleanly partitioned
+            promoted_ticks = {e.tick for e in self._pending_shift_entries}
+            if promoted_ticks:
+                self.ambient_lane.entries = [
+                    e for e in self.ambient_lane.entries if e.tick not in promoted_ticks
+                ]
+            new_lane = ContextLane(
+                lane_id=new_id,
+                kind=LaneKind.TASK_LANE,
+                centroid_vec=new_centroid,
+                entries=promoted_entries,
+                ttl_ticks=0,
+                created_tick=promoted_entries[0].tick if promoted_entries else cur_tick,
+                last_tick=cur_tick,
+                sample_count=len(self._pending_shift_vecs),
+            )
+            self.task_lanes[new_id] = new_lane
+            self.active_task_lane_id = new_id
+            final_cusum = float(self._cusum_stat)
+            self._reset_shift_state()
+            return LaneRoutingDecision(
+                target_lane_id=new_id,
+                target_kind=LaneKind.TASK_LANE,
+                active_task_lane_id=new_id,
+                cosine_to_task=round(cos_active, 6),
+                orthogonal_deviation=round(orth_dev, 6),
+                cusum_stat=round(final_cusum, 6),
+                slow_track_g_gate=1.0,
+                spawned_new_task_lane=True,
+                coherent_shift_streak=streak,
+            )
+
+        # Isolated banter or unconfirmed shift -> route strictly to AMBIENT_FAST_LANE with g_gate=0.0
+        self.ambient_lane.entries.append(pending_entry)
+        self.ambient_lane.last_tick = cur_tick
+        return LaneRoutingDecision(
+            target_lane_id=self.ambient_lane.lane_id,
+            target_kind=LaneKind.AMBIENT_FAST_LANE,
+            active_task_lane_id=self.active_task_lane_id,
+            cosine_to_task=round(cos_active, 6),
+            orthogonal_deviation=round(orth_dev, 6),
+            cusum_stat=round(self._cusum_stat, 6),
+            slow_track_g_gate=0.0,
+            spawned_new_task_lane=False,
+            coherent_shift_streak=streak,
+        )
+
+    def prune_expired_ambient(self, current_tick: int, *, ttl_ticks: int | None = None) -> int:
+        """Prune expired entries from ``AMBIENT_FAST_LANE`` without touching any ``TASK_LANE_*``."""
+        eff_ttl = self.ambient_ttl_ticks if ttl_ticks is None else max(1, int(ttl_ticks))
+        cur = int(current_tick)
+        before = len(self.ambient_lane.entries)
+        self.ambient_lane.entries = [
+            e for e in self.ambient_lane.entries if (cur - int(e.tick)) < eff_ttl
+        ]
+        return before - len(self.ambient_lane.entries)
+
+    def assemble_foreground_context(self, *, max_entries: int = 16) -> dict[str, Any]:
+        """Assemble foreground reasoning context strictly from the active ``TASK_LANE`` (0% banter leakage)."""
+        active = self.task_lanes[self.active_task_lane_id]
+        recent = active.entries[-max(1, int(max_entries)) :]
+        return {
+            "active_lane_id": active.lane_id,
+            "lane_kind": active.kind.value,
+            "entries": [
+                {
+                    "tick": e.tick,
+                    "content": e.content,
+                    "origin": e.origin.name,
+                    "lane_id": e.lane_id,
+                }
+                for e in recent
+            ],
+            "entry_count": len(recent),
+            "ambient_excluded_count": len(self.ambient_lane.entries),
+            "task_lane_ids": sorted(self.task_lanes.keys()),
+        }
+
+
 class WorkingMemory:
     """4–7 slot ACT-R Focus Working Memory backed by 152-byte ``ConcreteTraceStore``.
 
@@ -533,6 +1085,9 @@ class WorkingMemory:
       optional ``CodeGraph`` neighbor weights.
     - Global Workspace competition & broadcast fan-out via ``subscribe()`` and
       ``compete_and_broadcast()`` driven by PBWM/OpAL ``(G_i, N_i)`` arbitration.
+    - PR-8 orthogonal context lanes (``ContextLaneRouter``), slow partner traits
+      (``OtherTraitMap``, ``taint_local_private=1``), and isolated ``unverified_claim_buffer`` /
+      ``open_goal_buffer`` preventing recency drift and sycophancy.
     """
 
     def __init__(
@@ -544,6 +1099,7 @@ class WorkingMemory:
         cold_store: ConcreteTraceStore | None = None,
         code_graph=None,
         neighbor_fn: NeighborFn | None = None,
+        ambient_ttl_ticks: int = DEFAULT_AMBIENT_TTL_TICKS,
     ) -> None:
         self.capacity = max(MIN_HOT_SLOTS, min(MAX_HOT_SLOTS, int(capacity)))
         self.decay = float(decay)
@@ -559,6 +1115,11 @@ class WorkingMemory:
         self._broadcast_history: list[BroadcastEvent] = []
         self.broadcast_count: int = 0
         self._default_bg_gate: Any = None
+        # PR-8 Affective-Social Appraisal & Orthogonal Context Lanes
+        self.other_trait_map: OtherTraitMap = OtherTraitMap()
+        self.lane_router: ContextLaneRouter = ContextLaneRouter(ambient_ttl_ticks=ambient_ttl_ticks)
+        self.unverified_claim_buffer: list[dict[str, Any]] = []
+        self.open_goal_buffer: list[dict[str, Any]] = []
 
     @property
     def hot_entities(self) -> tuple[FocusEntity, ...]:
@@ -1024,6 +1585,93 @@ class WorkingMemory:
             callback(event)
             self._delivery_counts[sub_name] = self._delivery_counts.get(sub_name, 0) + 1
 
+    def route_context_turn(
+        self,
+        vec_16k: Any,
+        *,
+        content: str = "",
+        tick: int | None = None,
+        origin: EpistemicOrigin = EpistemicOrigin.LOCAL_VERIFIED,
+        trait_observation: Mapping[str, float] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> LaneRoutingDecision:
+        """Route one 16,384-D vector into TASK_LANE vs AMBIENT_FAST_LANE and gate slow trait updates."""
+        decision = self.lane_router.route(
+            vec_16k,
+            content=content,
+            tick=tick,
+            origin=origin,
+            metadata=metadata,
+        )
+        if trait_observation is not None:
+            # Closed-gate PBWM default: AMBIENT_FAST_LANE forces slow_track_g_gate == 0.0 -> 0.0 trait mutation
+            self.other_trait_map.update(
+                trait_observation,
+                g_gate=decision.slow_track_g_gate,
+                verified=(origin is EpistemicOrigin.LOCAL_VERIFIED),
+            )
+        return decision
+
+    def record_unverified_claim(
+        self,
+        claim_hash: str,
+        content: str,
+        *,
+        tick: int = 0,
+        ttl_ticks: int = DEFAULT_UNVERIFIED_CLAIM_TTL_TICKS,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Park an unverified ``USER_CLAIM`` in volatile candidate storage (never verified fact memory)."""
+        entry = {
+            "claim_hash": str(claim_hash),
+            "content": str(content),
+            "origin": EpistemicOrigin.USER_CLAIM,
+            "tick": int(tick),
+            "ttl_ticks": max(1, int(ttl_ticks)),
+            "metadata": dict(metadata or {}),
+        }
+        self.unverified_claim_buffer.append(entry)
+        return entry
+
+    def record_open_goal(
+        self,
+        goal_id: str,
+        content: str,
+        *,
+        tick: int = 0,
+        origin: EpistemicOrigin = EpistemicOrigin.USER_CLAIM,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store an open frontier engineering/research goal for decomposition without polluting fact tables."""
+        entry = {
+            "goal_id": str(goal_id),
+            "content": str(content),
+            "kind": "open_goal",
+            "origin": origin,
+            "tick": int(tick),
+            "metadata": dict(metadata or {}),
+        }
+        self.open_goal_buffer.append(entry)
+        return entry
+
+    def prune_unverified_claims(self, current_tick: int) -> int:
+        """Reclaim expired unpromoted ``USER_CLAIM`` entries during Synthetic Sleep."""
+        before = len(self.unverified_claim_buffer)
+        cur = int(current_tick)
+        self.unverified_claim_buffer = [
+            item
+            for item in self.unverified_claim_buffer
+            if (cur - int(item.get("tick", 0))) < max(1, int(item.get("ttl_ticks", DEFAULT_UNVERIFIED_CLAIM_TTL_TICKS)))
+        ]
+        return before - len(self.unverified_claim_buffer)
+
+    def assemble_foreground_context(self, *, max_entries: int = 16) -> dict[str, Any]:
+        """Assemble foreground reasoning context strictly from active ``TASK_LANE`` + open goals (0% banter)."""
+        ctx = self.lane_router.assemble_foreground_context(max_entries=max_entries)
+        ctx["open_goals"] = [dict(g) for g in self.open_goal_buffer[-8:]]
+        ctx["unverified_claim_count"] = len(self.unverified_claim_buffer)
+        return ctx
+
 
 # ---------------------------------------------------------------------------
 # GoalStack Linked with ACT-R WorkingMemory
@@ -1453,18 +2101,26 @@ __all__ = [
     "CODE_TO_VERDICT",
     "ConcreteTrace",
     "ConcreteTraceStore",
+    "ContextLane",
+    "ContextLaneEntry",
+    "ContextLaneRouter",
+    "DEFAULT_AMBIENT_TTL_TICKS",
     "DEFAULT_DECAY",
     "DEFAULT_DISAMBIG_MARGIN",
     "DEFAULT_HOT_SLOTS",
     "DEFAULT_REACTIVATE_MIN_SIM",
+    "DEFAULT_UNVERIFIED_CLAIM_TTL_TICKS",
     "EntityDictionary",
     "FLAG_PINNED",
     "FocusEntity",
     "GoalFrame",
     "GoalStack",
+    "LaneKind",
+    "LaneRoutingDecision",
     "MAX_HOT_SLOTS",
     "MIN_DELTA_T",
     "MIN_HOT_SLOTS",
+    "OtherTraitMap",
     "RankedFocus",
     "ReferenceResolution",
     "TRACE_BYTES",

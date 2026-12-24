@@ -826,6 +826,8 @@ class BasalGangliaGate:
         ep_nogo_prior = 0.0
         if origin is EpistemicOrigin.EXTERNAL_WEB:
             ep_nogo_prior = 0.45
+        elif origin is EpistemicOrigin.USER_CLAIM:
+            ep_nogo_prior = 0.30
         elif origin is EpistemicOrigin.INTERNAL_SIM:
             ep_nogo_prior = 0.35
         elif origin is EpistemicOrigin.QUARANTINED:
