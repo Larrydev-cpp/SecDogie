@@ -27,6 +27,15 @@ from .abstraction_library import (
     compile_oneshot_verified_macro,
     compile_skill_macros,
 )
+from .affective_field import (
+    CognitiveGainField,
+    CoupledAffectiveField,
+    CoupledAffectiveSnapshot,
+    InternalAffectObservation,
+    OtherBehaviorObservation,
+    PerceivedOtherAffectState,
+    SelfAffectState,
+)
 from .belief import (
     DDM_DT,
     DDM_MAX_STEPS,
@@ -95,6 +104,12 @@ from .fuzzy_recall import (
     phonetic_skeleton,
     subword_lsh_signature,
     subword_similarity,
+)
+from .persona_subspace import (
+    PERSONA_PROFILE_FIELDS,
+    DecodedInputResult,
+    PersonaPrototype,
+    PersonaSubspaceMemory,
 )
 from .plan import DISSUADE, PROCEED, REFUSE, STEPS, Thought, think, weightiest
 from .trajectory import (
@@ -313,4 +328,15 @@ __all__ = [
     "check_macro_assertions",
     "compile_oneshot_verified_macro",
     "compile_skill_macros",
+    "CognitiveGainField",
+    "CoupledAffectiveField",
+    "CoupledAffectiveSnapshot",
+    "DecodedInputResult",
+    "InternalAffectObservation",
+    "OtherBehaviorObservation",
+    "PERSONA_PROFILE_FIELDS",
+    "PerceivedOtherAffectState",
+    "PersonaPrototype",
+    "PersonaSubspaceMemory",
+    "SelfAffectState",
 ]
