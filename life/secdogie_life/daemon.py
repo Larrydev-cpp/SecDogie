@@ -50,6 +50,7 @@ from secdogie_citadel.cortex import (
     DynamicSocraticArcGate,
     EpistemicOrigin,
     EpistemicWriteBarrier,
+    EVBSWRReplayer,
     FrontierReasoningResult,
     FrontierTask,
     GateAction,
@@ -73,6 +74,11 @@ from secdogie_citadel.cortex import (
     RVQ16KQuantizer,
     SelfModel,
     StreamingCUSUMDetector,
+    StructuralReferenceFrame,
+    SWRBurstReport,
+    TEMTHippocampalBridge,
+    TEMTHippocampalMemory,
+    TEMTRecallResult,
     UnifiedFrontierReasoner,
     VerifierAttestation,
     canonical_claim_hash,
@@ -452,12 +458,27 @@ class LifeDaemon:
         )
         self.dynamic_manifold = DynamicCoordinateManifold(dim=self.cortex.dim)
         self.affective_field = CoupledAffectiveField()
+        # PR-10: TEM-t Key-Value Hippocampal Memory, vmPFC/EC Hexagonal Grid & Waking EVB SWR Replayer
+        self.affective_grid = self.affective_field.hex_grid
+        self.temt_memory = TEMTHippocampalMemory(
+            affect_dim=self.affective_grid.combined_dim,
+            value_dim=self.cortex.dim,
+        )
+        self.temt_bridge = TEMTHippocampalBridge(self.temt_memory)
+        self.swr_replayer = EVBSWRReplayer(
+            temt_memory=self.temt_memory,
+            dynamic_manifold=self.dynamic_manifold,
+        )
         self.last_lane_decision: LaneRoutingDecision | None = None
         self.last_ddm_judgment: DDMJudgmentResult | None = None
         self.last_appraisal_state: AffectiveAppraisalState | None = None
         self.last_policy_register: PolicyRegister | None = None
         self.last_affective_snapshot: CoupledAffectiveSnapshot | None = None
         self.last_gain_field: CognitiveGainField | None = None
+        self.last_temt_frame: StructuralReferenceFrame | None = None
+        self.last_temt_recall: TEMTRecallResult | None = None
+        self.last_swr_burst: SWRBurstReport | None = None
+        self._prev_appraisal_err: float = 0.0
         self.last_foreground_context: dict[str, object] = {}
         self.genesis: GenesisBootstrapper | None = None
         self.local_api: LocalLifeBridge | None = None
@@ -1873,6 +1894,8 @@ class LifeDaemon:
         proactive_priority: float | None = None,
         other_behavior: OtherBehaviorObservation | None = None,
         invariant_tension: float = 0.0,
+        temt_action_id: str = "step",
+        force_swr: bool = False,
     ) -> MicroCycleReport:
         """Advance one continuous micro-cycle of consciousness (Task / DMN / Synthetic Sleep)."""
         with self._lock:
@@ -1897,6 +1920,8 @@ class LifeDaemon:
                 proactive_priority=proactive_priority,
                 other_behavior=other_behavior,
                 invariant_tension=invariant_tension,
+                temt_action_id=temt_action_id,
+                force_swr=force_swr,
             )
 
     def _tick_unlocked(
@@ -1922,6 +1947,8 @@ class LifeDaemon:
         proactive_priority: float | None = None,
         other_behavior: OtherBehaviorObservation | None = None,
         invariant_tension: float = 0.0,
+        temt_action_id: str = "step",
+        force_swr: bool = False,
     ) -> MicroCycleReport:
         t0 = time.perf_counter()
         self.cycle_count += 1
@@ -2300,12 +2327,64 @@ class LifeDaemon:
                 verified_discovery = True
                 eff_surprise = max(eff_surprise, primary_disc.surprise_score)
 
-        # GWT Concurrent 3-Source Competition & Broadcast Fan-Out:
-        #   (i) sensory + _cortical_state delta, (ii) Hippocampus.recall, (iii) ResearchStation EXTERNAL_WEB claims
+        # GWT Concurrent Multi-Source Competition & Broadcast Fan-Out:
+        #   (i) sensory + _cortical_state delta, (ii) Hippocampus.recall,
+        #   (iii) ResearchStation EXTERNAL_WEB claims, (iv) PR-10 Waking-State EVB SWR Replay
         state_vec = self._cortical_slow if self._cortical_slow is not None else np.zeros(self.cortex.dim, dtype=np.float32)
         cortical_digest = hashlib.sha256(state_vec.tobytes()).hexdigest()[:16]
         hlc_raw = self.clock.tick()
         hlc_int = int.from_bytes(hlc_raw, "big")
+
+        # PR-10: Factorized TEM-t structural frame g_t = [g_task, g_partner, g_affect],
+        # Dual-Path PFC/EC Recall, and Waking-State EVB (Gain x Need) SWR Replayer
+        g_partner: np.ndarray | None = None
+        if active_task_c is not None and len(self.working_memory.persona_subspace) > 0:
+            g_partner, _, _, _, _ = self.working_memory.persona_subspace.context_offset_and_profile(active_task_c)
+        g_affect = aff_snap.grid_state.combined_grid_coord if aff_snap.grid_state is not None else None
+        curr_frame = self.temt_memory.build_frame(
+            g_task=active_task_c,
+            g_partner=g_partner,
+            g_affect=g_affect,
+            action_id=temt_action_id,
+            advance_path=True,
+            tick=self.cycle_count,
+        )
+        self.last_temt_frame = curr_frame
+        pred_frame = self.temt_memory.build_frame(
+            g_task=self.temt_memory.path_integrator.peek_next(temt_action_id),
+            g_partner=g_partner,
+            g_affect=g_affect,
+            action_id=temt_action_id,
+            advance_path=False,
+            tick=self.cycle_count + 1,
+        )
+        if len(self.temt_memory) > 0:
+            ec_cue = state_vec if float(np.linalg.norm(state_vec)) > 1e-6 else None
+            self.last_temt_recall = self.temt_memory.query_dual_path(
+                pfc_frame_g=curr_frame,
+                ec_sensory_x=ec_cue,
+                top_k=3,
+            )
+        else:
+            self.last_temt_recall = None
+
+        error_jump = max(0.0, pre_err - self._prev_appraisal_err)
+        aff_pe = aff_snap.grid_state.affective_prediction_error if aff_snap.grid_state is not None else 0.0
+        is_idle_dmn = self.mode is CognitiveMode.DMN and not human_called
+        swr_burst = self.swr_replayer.maybe_replay(
+            current_frame=curr_frame,
+            predicted_next_frame=pred_frame,
+            current_tick=self.cycle_count,
+            is_idle_dmn=is_idle_dmn,
+            novelty=eff_surprise,
+            error_jump=error_jump,
+            global_error=pre_err,
+            affective_pred_error=aff_pe,
+            arousal_gain=gain_field.reconsolidation_window_gain,
+            force_swr=force_swr,
+        )
+        self.last_swr_burst = swr_burst
+        self._prev_appraisal_err = pre_err
 
         gwt_candidates: list[BroadcastCandidate | dict[str, object]] = [
             BroadcastCandidate(
@@ -2355,6 +2434,21 @@ class LifeDaemon:
                     salience=float(ext_claim.get("salience", 0.45)),
                     risk=0.25 if ext_claim.get("action") == GateAction.STEER else 0.05,
                     slot_idx=2 + c_idx,
+                )
+            )
+
+        # (iv) PR-10 Waking-State EVB (Gain x Need) SWR Replay spontaneous memories (strictly LOCAL_VERIFIED)
+        for swr_ev in swr_burst.events:
+            gwt_candidates.append(
+                BroadcastCandidate(
+                    candidate_id=f"swr:{swr_ev.concept_id}:{self.cycle_count}",
+                    content=(swr_ev.summary or swr_ev.concept_id)[:120],
+                    origin=EpistemicOrigin.LOCAL_VERIFIED,
+                    source="swr_replay",
+                    feature_vec=swr_ev.value_vec,
+                    salience=min(0.85, 0.30 + 0.55 * swr_ev.evb_score),
+                    risk=0.0,
+                    slot_idx=4,
                 )
             )
 
@@ -2415,6 +2509,9 @@ class LifeDaemon:
             "abstained": abstention.abstain,
             "appraisal_regime": appraisal_state.regime.value,
             "active_context_lane": self.working_memory.lane_router.active_task_lane_id,
+            "swr_replayed_count": len(swr_burst.events),
+            "feeling_of_knowing": bool(self.last_temt_recall.feeling_of_knowing) if self.last_temt_recall is not None else False,
+            "affective_grid_pred_error": round(float(aff_pe), 6),
         }
         if sleep_rep is not None and sleep_rep.new_primitives:
             meta["new_primitives"] = [p.prim_id for p in sleep_rep.new_primitives]
