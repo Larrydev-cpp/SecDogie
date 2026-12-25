@@ -286,6 +286,124 @@ def _configure_simd_lib(lib: ctypes.CDLL) -> bool:
         c_vp,
     ]
     lib.sd_fused_gauss_bg_step.restype = None
+
+    if hasattr(lib, "sd_gdn2_step_f32"):
+        lib.sd_gdn2_step_f32.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_i32,
+            c_i32,
+            c_vp,
+            c_vp,
+        ]
+        lib.sd_gdn2_step_f32.restype = c_i32
+
+        lib.sd_gdn2_readout_f32.argtypes = [c_vp, c_vp, c_i32, c_i32, c_vp]
+        lib.sd_gdn2_readout_f32.restype = c_i32
+
+        lib.sd_uhn_retrieve_f32.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+        ]
+        lib.sd_uhn_retrieve_f32.restype = c_i32
+
+        if hasattr(lib, "sd_uhn_dual_retrieve_f32"):
+            lib.sd_uhn_dual_retrieve_f32.argtypes = [
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_f32,
+                c_f32,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+            ]
+            lib.sd_uhn_dual_retrieve_f32.restype = c_i32
+
+        lib.sd_kwta_separate_f32.argtypes = [c_vp, c_i32, c_i32, c_vp]
+        lib.sd_kwta_separate_f32.restype = None
+
+        lib.sd_project_kwta_f32.argtypes = [c_vp, c_vp, c_i32, c_i32, c_i32, c_i32, c_vp]
+        lib.sd_project_kwta_f32.restype = None
+
+        lib.sd_bilinear_grid_readout_f32.argtypes = [
+            c_vp,
+            c_vp,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_i32,
+            c_f32,
+            c_f32,
+            c_vp,
+        ]
+        lib.sd_bilinear_grid_readout_f32.restype = None
+
+        if hasattr(lib, "sd_grid_step_f32"):
+            lib.sd_grid_step_f32.argtypes = [
+                c_vp,
+                c_vp,
+                c_i32,
+                c_vp,
+                c_vp,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_i32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_i32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_f32,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+                c_vp,
+            ]
+            lib.sd_grid_step_f32.restype = None
+
+        lib.sd_temt_path_step_f32.argtypes = [c_vp, c_vp, c_vp, c_f32, c_i32, c_vp]
+        lib.sd_temt_path_step_f32.restype = None
     return True
 
 
@@ -358,21 +476,24 @@ def _load_native_simd_lib() -> tuple[ctypes.CDLL | None, str]:
             return None, "numpy"
         return None, "numpy"
 
+    env_override = os.environ.get("SECDOGIE_SIMD_LIB", "").strip()
+    stale_fallback: tuple[ctypes.CDLL | None, str] = (None, "numpy")
     for cand in cands:
         if cand.is_file():
             lib, name = _try_load(cand)
             if lib is not None:
-                return lib, name
+                if hasattr(lib, "sd_gdn2_step_f32") or env_override:
+                    return lib, name
+                stale_fallback = (lib, name)
 
-    # Fresh checkout without prebuilt .so/.dylib: attempt one-shot local C11 compilation
-    env_override = os.environ.get("SECDOGIE_SIMD_LIB", "").strip()
+    # Fresh checkout or stale prebuilt .so/.dylib: attempt one-shot local C11 compilation
     if not env_override:
         built = _try_autobuild_simd_lib()
         if built is not None and built.is_file():
             lib, name = _try_load(built)
             if lib is not None:
                 return lib, name
-    return None, "numpy"
+    return stale_fallback
 
 
 _NATIVE_SIMD_LIB, _NATIVE_SIMD_BACKEND = _load_native_simd_lib()

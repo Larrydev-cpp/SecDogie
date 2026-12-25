@@ -1812,3 +1812,912 @@ SD_SIMD_API void sd_fused_gauss_bg_step(
         free(prev_alloc);
     }
 }
+
+/* =========================================================================
+ * 4. PR-11 TEM-t Gated Delta Rule-2, Larimar, UHN, k-WTA & Emergent Grid SIMD
+ * ========================================================================= */
+
+static inline float sd_dot_f32_fast(const float *a, const float *b, int32_t n) {
+    int32_t i = 0;
+#if defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        acc0 = sd_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = sd_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        acc0 = sd_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    __m256 s8 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(s8);
+    __m128 hi = _mm256_extractf128_ps(s8, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, shuf);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    for (; i + 4 <= n; i += 4) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), vld1q_f32(b + i));
+    }
+    float32x4_t s4 = vaddq_f32(acc0, acc1);
+    float sum = vgetq_lane_f32(s4, 0) + vgetq_lane_f32(s4, 1)
+              + vgetq_lane_f32(s4, 2) + vgetq_lane_f32(s4, 3);
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+#endif
+}
+
+static inline float sd_l2_sq_f32_fast(const float *a, const float *b, int32_t n) {
+    int32_t i = 0;
+#if defined(__AVX2__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+        __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+        acc0 = sd_fmadd_ps(d0, d0, acc0);
+        acc1 = sd_fmadd_ps(d1, d1, acc1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+        acc0 = sd_fmadd_ps(d0, d0, acc0);
+    }
+    __m256 s8 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(s8);
+    __m128 hi = _mm256_extractf128_ps(s8, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, shuf);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    for (; i < n; ++i) {
+        float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t d0 = vsubq_f32(vld1q_f32(a + i), vld1q_f32(b + i));
+        float32x4_t d1 = vsubq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t d0 = vsubq_f32(vld1q_f32(a + i), vld1q_f32(b + i));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+    }
+    float32x4_t s4 = vaddq_f32(acc0, acc1);
+    float sum = vgetq_lane_f32(s4, 0) + vgetq_lane_f32(s4, 1)
+              + vgetq_lane_f32(s4, 2) + vgetq_lane_f32(s4, 3);
+    for (; i < n; ++i) {
+        float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (; i < n; ++i) {
+        float d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+#endif
+}
+
+static inline float sd_l1_dist_f32_fast(const float *a, const float *b, int32_t n) {
+    int32_t i = 0;
+#if defined(__AVX2__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        __m256 d0 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        __m256 d1 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+        acc0 = _mm256_add_ps(acc0, d0);
+        acc1 = _mm256_add_ps(acc1, d1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 d0 = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+        acc0 = _mm256_add_ps(acc0, d0);
+    }
+    __m256 s8 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(s8);
+    __m128 hi = _mm256_extractf128_ps(s8, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    __m128 shuf = _mm_movehdup_ps(s4);
+    __m128 s2 = _mm_add_ps(s4, shuf);
+    float sum = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+    for (; i < n; ++i) {
+        sum += fabsf(a[i] - b[i]);
+    }
+    return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (; i + 4 <= n; i += 4) {
+        acc = vaddq_f32(acc, vabdq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    }
+    float sum = vgetq_lane_f32(acc, 0) + vgetq_lane_f32(acc, 1)
+              + vgetq_lane_f32(acc, 2) + vgetq_lane_f32(acc, 3);
+    for (; i < n; ++i) {
+        sum += fabsf(a[i] - b[i]);
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (; i < n; ++i) {
+        sum += fabsf(a[i] - b[i]);
+    }
+    return sum;
+#endif
+}
+
+static inline void sd_axpy_f32_fast(float *dst, float scale, const float *src, int32_t n) {
+    int32_t i = 0;
+#if defined(__AVX2__)
+    __m256 vs = _mm256_set1_ps(scale);
+    for (; i + 8 <= n; i += 8) {
+        __m256 d = _mm256_loadu_ps(dst + i);
+        __m256 x = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, sd_fmadd_ps(vs, x, d));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t vs = vdupq_n_f32(scale);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t d = vld1q_f32(dst + i);
+        float32x4_t x = vld1q_f32(src + i);
+        vst1q_f32(dst + i, vfmaq_f32(d, vs, x));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[i] += scale * src[i];
+    }
+}
+
+SD_SIMD_API int32_t sd_gdn2_step_f32(
+    float *S,
+    const float *k,
+    const float *z,
+    const float *alpha_decay,
+    const float *b_erase,
+    const float *w_write,
+    float alpha_sign,
+    float beta_erase_scalar,
+    float gamma_write_scalar,
+    int32_t value_dim,
+    int32_t key_dim,
+    float *out_readout_r,
+    float *out_residual_norm
+) {
+    if (!S || !k || value_dim <= 0 || key_dim <= 0) {
+        return 1;
+    }
+    if (alpha_sign >= 0.0f && !z) {
+        return 1;
+    }
+
+    float k_norm_sq = sd_dot_f32_fast(k, k, key_dim);
+    if (!isfinite(k_norm_sq) || k_norm_sq <= 1e-12f || !isfinite(alpha_sign)) {
+        return 1;
+    }
+    if (z) {
+        float z_norm_sq = sd_dot_f32_fast(z, z, value_dim);
+        if (!isfinite(z_norm_sq)) {
+            return 1;
+        }
+    }
+
+    /* Precompute effective key-side erase vector: k_eff[j] = (b_erase[j] * k[j]) / k_norm_sq */
+    float stack_keff[256];
+    float *k_eff = (key_dim <= 256) ? stack_keff : (float *)malloc((size_t)key_dim * sizeof(float));
+    if (!k_eff) {
+        return 1;
+    }
+    float inv_k2 = 1.0f / k_norm_sq;
+    if (b_erase) {
+        for (int32_t j = 0; j < key_dim; ++j) {
+            float b = b_erase[j];
+            if (!isfinite(b)) {
+                if (key_dim > 256) {
+                    free(k_eff);
+                }
+                return 1;
+            }
+            if (b < 0.0f) b = 0.0f;
+            if (b > 1.0f) b = 1.0f;
+            k_eff[j] = (b * k[j]) * inv_k2;
+        }
+    } else {
+        float b = beta_erase_scalar;
+        if (b < 0.0f) b = 0.0f;
+        if (b > 1.0f) b = 1.0f;
+        float sc = b * inv_k2;
+        for (int32_t j = 0; j < key_dim; ++j) {
+            k_eff[j] = k[j] * sc;
+        }
+    }
+
+    double res_sq_acc = 0.0;
+    for (int32_t i = 0; i < value_dim; ++i) {
+        float *row = S + (size_t)i * (size_t)key_dim;
+        float a_i = alpha_decay ? alpha_decay[i] : 1.0f;
+        if (!isfinite(a_i)) a_i = 1.0f;
+        if (a_i < 0.0f) a_i = 0.0f;
+        if (a_i > 1.0f) a_i = 1.0f;
+
+        /* Fused channel-wise fp32 decay + readout r_i = dot(a_i * row, k) */
+        float r_i;
+        if (a_i != 1.0f) {
+            int32_t j = 0;
+#if defined(__AVX2__)
+            __m256 va = _mm256_set1_ps(a_i);
+            __m256 acc = _mm256_setzero_ps();
+            for (; j + 8 <= key_dim; j += 8) {
+                __m256 v = _mm256_mul_ps(_mm256_loadu_ps(row + j), va);
+                _mm256_storeu_ps(row + j, v);
+                acc = sd_fmadd_ps(v, _mm256_loadu_ps(k + j), acc);
+            }
+            __m128 lo = _mm256_castps256_ps128(acc);
+            __m128 hi = _mm256_extractf128_ps(acc, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            __m128 shuf = _mm_movehdup_ps(s4);
+            __m128 s2 = _mm_add_ps(s4, shuf);
+            r_i = _mm_cvtss_f32(_mm_add_ss(s2, _mm_movehl_ps(shuf, s2)));
+            for (; j < key_dim; ++j) {
+                float v = row[j] * a_i;
+                row[j] = v;
+                r_i += v * k[j];
+            }
+#else
+            r_i = 0.0f;
+            for (; j < key_dim; ++j) {
+                float v = row[j] * a_i;
+                row[j] = v;
+                r_i += v * k[j];
+            }
+#endif
+        } else {
+            r_i = sd_dot_f32_fast(row, k, key_dim);
+        }
+
+        if (out_readout_r) {
+            out_readout_r[i] = r_i;
+        }
+
+        float w_i = w_write ? w_write[i] : gamma_write_scalar;
+        if (!isfinite(w_i)) w_i = 1.0f;
+        if (w_i < 0.0f) w_i = 0.0f;
+        if (w_i > 1.0f) w_i = 1.0f;
+
+        float err_i;
+        if (alpha_sign >= 0.0f) {
+            /* Gated Delta Rule-2 / Larimar one-shot write (alpha = +1) */
+            err_i = z[i] - r_i;
+        } else {
+            /* Larimar selective one-shot forget (alpha = -1): erase readout r_i along k */
+            err_i = r_i;
+        }
+        res_sq_acc += (double)err_i * (double)err_i;
+        float delta_i = alpha_sign * w_i * err_i;
+        if (delta_i != 0.0f) {
+            sd_axpy_f32_fast(row, delta_i, k_eff, key_dim);
+        }
+    }
+
+    if (out_residual_norm) {
+        *out_residual_norm = (float)sqrt(res_sq_acc);
+    }
+    if (key_dim > 256) {
+        free(k_eff);
+    }
+    return 0;
+}
+
+SD_SIMD_API int32_t sd_gdn2_readout_f32(
+    const float *S,
+    const float *k,
+    int32_t value_dim,
+    int32_t key_dim,
+    float *out_r
+) {
+    if (!S || !k || !out_r || value_dim <= 0 || key_dim <= 0) {
+        return 1;
+    }
+    float k_norm_sq = sd_dot_f32_fast(k, k, key_dim);
+    if (!isfinite(k_norm_sq)) {
+        return 1;
+    }
+    for (int32_t i = 0; i < value_dim; ++i) {
+        out_r[i] = sd_dot_f32_fast(S + (size_t)i * (size_t)key_dim, k, key_dim);
+    }
+    return 0;
+}
+
+static inline float sd_sim_to_fam_f32(float sim, int32_t kernel_id, int32_t key_dim) {
+    float f;
+    if (kernel_id == SD_UHN_EUCLIDEAN) {
+        f = 1.0f - 0.5f * sim * sim;
+    } else if (kernel_id == SD_UHN_MANHATTAN) {
+        float sc = sqrtf((float)(key_dim > 0 ? key_dim : 1));
+        f = 1.0f + sim / (sc > 1.0f ? sc : 1.0f);
+    } else {
+        f = sim;
+    }
+    if (f < -1.0f) f = -1.0f;
+    if (f > 1.0f) f = 1.0f;
+    return f;
+}
+
+static inline void sd_compute_uhn_stats_f32(
+    const float *sims,
+    const float *weights,
+    int32_t num_rows,
+    int32_t kernel_id,
+    int32_t key_dim,
+    float *out_stats
+) {
+    if (!out_stats || num_rows <= 0) {
+        return;
+    }
+    int32_t top1 = 0;
+    int32_t top2 = (num_rows >= 2) ? 1 : -1;
+    if (num_rows >= 2 && sims[1] > sims[0]) {
+        top1 = 1;
+        top2 = 0;
+    }
+    for (int32_t r = 2; r < num_rows; ++r) {
+        if (sims[r] > sims[top1]) {
+            top2 = top1;
+            top1 = r;
+        } else if (top2 < 0 || sims[r] > sims[top2]) {
+            top2 = r;
+        }
+    }
+    float f1 = sd_sim_to_fam_f32(sims[top1], kernel_id, key_dim);
+    float f2 = (top2 >= 0) ? sd_sim_to_fam_f32(sims[top2], kernel_id, key_dim) : -1.0f;
+    double norm_ent = 0.0;
+    if (num_rows >= 2) {
+        double ent = 0.0;
+        for (int32_t r = 0; r < num_rows; ++r) {
+            double w = (double)weights[r];
+            if (w > 1e-12) {
+                ent -= w * log(w);
+            }
+        }
+        norm_ent = ent / log((double)num_rows);
+        if (norm_ent < 0.0) norm_ent = 0.0;
+        if (norm_ent > 1.0) norm_ent = 1.0;
+    }
+    out_stats[0] = (float)top1;
+    out_stats[1] = (float)top2;
+    out_stats[2] = f1;
+    out_stats[3] = f2;
+    out_stats[4] = (float)norm_ent;
+    out_stats[5] = 0.0f;
+}
+
+SD_SIMD_API int32_t sd_uhn_retrieve_f32(
+    const float *q,
+    const float *K_mat,
+    const float *V_mat,
+    const float *F_mat,
+    int32_t num_rows,
+    int32_t key_dim,
+    int32_t value_dim,
+    int32_t frame_dim,
+    int32_t kernel_id,
+    float beta,
+    float *out_sims,
+    float *out_weights,
+    float *out_evoked_v,
+    float *out_completed_g,
+    float *out_stats
+) {
+    if (!q || !K_mat || !out_sims || !out_weights || num_rows <= 0 || key_dim <= 0) {
+        return 1;
+    }
+    float q_sq = sd_dot_f32_fast(q, q, key_dim);
+    if (!isfinite(q_sq)) {
+        return 1;
+    }
+
+    double max_logit = -1e300;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        const float *k_row = K_mat + (size_t)r * (size_t)key_dim;
+        float sim;
+        if (kernel_id == SD_UHN_EUCLIDEAN) {
+            float d2 = sd_l2_sq_f32_fast(q, k_row, key_dim);
+            if (d2 < 0.0f) d2 = 0.0f;
+            sim = -sqrtf(d2);
+        } else if (kernel_id == SD_UHN_MANHATTAN) {
+            sim = -sd_l1_dist_f32_fast(q, k_row, key_dim);
+        } else {
+            sim = sd_dot_f32_fast(q, k_row, key_dim);
+        }
+        out_sims[r] = sim;
+        double lg = (double)beta * (double)sim;
+        if (lg > max_logit) {
+            max_logit = lg;
+        }
+    }
+
+    double w_sum = 0.0;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        double shifted = (double)beta * (double)out_sims[r] - max_logit;
+        if (shifted < -60.0) shifted = -60.0;
+        double e = exp(shifted);
+        out_weights[r] = (float)e;
+        w_sum += e;
+    }
+    float inv_sum = (w_sum > 1e-12) ? (float)(1.0 / w_sum) : 0.0f;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        out_weights[r] *= inv_sum;
+    }
+
+    if (V_mat && out_evoked_v && value_dim > 0) {
+        memset(out_evoked_v, 0, (size_t)value_dim * sizeof(float));
+        for (int32_t r = 0; r < num_rows; ++r) {
+            float w = out_weights[r];
+            if (w > 1e-12f) {
+                sd_axpy_f32_fast(out_evoked_v, w, V_mat + (size_t)r * (size_t)value_dim, value_dim);
+            }
+        }
+        float vn2 = sd_dot_f32_fast(out_evoked_v, out_evoked_v, value_dim);
+        if (vn2 > 1e-16f) {
+            float inv_vn = 1.0f / sqrtf(vn2);
+            for (int32_t i = 0; i < value_dim; ++i) {
+                out_evoked_v[i] *= inv_vn;
+            }
+        }
+    }
+
+    if (F_mat && out_completed_g && frame_dim > 0) {
+        memset(out_completed_g, 0, (size_t)frame_dim * sizeof(float));
+        for (int32_t r = 0; r < num_rows; ++r) {
+            float w = out_weights[r];
+            if (w > 1e-12f) {
+                sd_axpy_f32_fast(out_completed_g, w, F_mat + (size_t)r * (size_t)frame_dim, frame_dim);
+            }
+        }
+        float gn2 = sd_dot_f32_fast(out_completed_g, out_completed_g, frame_dim);
+        if (gn2 > 1e-16f) {
+            float inv_gn = 1.0f / sqrtf(gn2);
+            for (int32_t i = 0; i < frame_dim; ++i) {
+                out_completed_g[i] *= inv_gn;
+            }
+        }
+    }
+    sd_compute_uhn_stats_f32(out_sims, out_weights, num_rows, kernel_id, key_dim, out_stats);
+    return 0;
+}
+
+static inline float sd_uhn_pair_sim_f32(const float *a, const float *b, int32_t dim, int32_t kernel_id) {
+    if (kernel_id == SD_UHN_EUCLIDEAN) {
+        float d2 = sd_l2_sq_f32_fast(a, b, dim);
+        return -sqrtf(d2 > 0.0f ? d2 : 0.0f);
+    }
+    if (kernel_id == SD_UHN_MANHATTAN) {
+        return -sd_l1_dist_f32_fast(a, b, dim);
+    }
+    return sd_dot_f32_fast(a, b, dim);
+}
+
+SD_SIMD_API int32_t sd_uhn_dual_retrieve_f32(
+    const float *q_k,
+    const float *x_u,
+    const float *k_cue,
+    const float *K_mat,
+    const float *V_mat,
+    const float *F_mat,
+    int32_t num_rows,
+    int32_t key_dim,
+    int32_t value_dim,
+    int32_t frame_dim,
+    int32_t kernel_id,
+    float pfc_weight,
+    float beta,
+    float *out_sims,
+    float *out_weights,
+    float *out_evoked_v,
+    float *out_completed_g,
+    float *out_stats
+) {
+    if (!K_mat || !V_mat || !out_sims || !out_weights || num_rows <= 0 || key_dim <= 0 || value_dim <= 0) {
+        return 1;
+    }
+    float w_pfc = pfc_weight;
+    if (w_pfc < 0.0f) w_pfc = 0.0f;
+    if (w_pfc > 1.0f) w_pfc = 1.0f;
+    float w_ec = 1.0f - w_pfc;
+
+    double max_logit = -1e300;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        const float *k_row = K_mat + (size_t)r * (size_t)key_dim;
+        const float *v_row = V_mat + (size_t)r * (size_t)value_dim;
+        float sp = q_k ? sd_uhn_pair_sim_f32(q_k, k_row, key_dim, kernel_id) : 0.0f;
+        float sv = x_u ? sd_uhn_pair_sim_f32(x_u, v_row, value_dim, kernel_id) : 0.0f;
+        float sk = k_cue ? sd_uhn_pair_sim_f32(k_cue, k_row, key_dim, kernel_id) : 0.0f;
+        float sec = 0.60f * sv + 0.40f * sk;
+        float sim = q_k ? (x_u ? (w_pfc * sp + w_ec * sec) : sp) : sec;
+        out_sims[r] = sim;
+        double lg = (double)beta * (double)sim;
+        if (lg > max_logit) {
+            max_logit = lg;
+        }
+    }
+
+    double w_sum = 0.0;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        double shifted = (double)beta * (double)out_sims[r] - max_logit;
+        if (shifted < -60.0) shifted = -60.0;
+        double e = exp(shifted);
+        out_weights[r] = (float)e;
+        w_sum += e;
+    }
+    float inv_sum = (w_sum > 1e-12) ? (float)(1.0 / w_sum) : 0.0f;
+    for (int32_t r = 0; r < num_rows; ++r) {
+        out_weights[r] *= inv_sum;
+    }
+
+    if (out_evoked_v && value_dim > 0) {
+        memset(out_evoked_v, 0, (size_t)value_dim * sizeof(float));
+        for (int32_t r = 0; r < num_rows; ++r) {
+            float w = out_weights[r];
+            if (w > 1e-12f) {
+                sd_axpy_f32_fast(out_evoked_v, w, V_mat + (size_t)r * (size_t)value_dim, value_dim);
+            }
+        }
+        float vn2 = sd_dot_f32_fast(out_evoked_v, out_evoked_v, value_dim);
+        if (vn2 > 1e-16f) {
+            float inv_vn = 1.0f / sqrtf(vn2);
+            for (int32_t i = 0; i < value_dim; ++i) {
+                out_evoked_v[i] *= inv_vn;
+            }
+        }
+    }
+
+    if (F_mat && out_completed_g && frame_dim > 0) {
+        memset(out_completed_g, 0, (size_t)frame_dim * sizeof(float));
+        for (int32_t r = 0; r < num_rows; ++r) {
+            float w = out_weights[r];
+            if (w > 1e-12f) {
+                sd_axpy_f32_fast(out_completed_g, w, F_mat + (size_t)r * (size_t)frame_dim, frame_dim);
+            }
+        }
+        float gn2 = sd_dot_f32_fast(out_completed_g, out_completed_g, frame_dim);
+        if (gn2 > 1e-16f) {
+            float inv_gn = 1.0f / sqrtf(gn2);
+            for (int32_t i = 0; i < frame_dim; ++i) {
+                out_completed_g[i] *= inv_gn;
+            }
+        }
+    }
+    sd_compute_uhn_stats_f32(out_sims, out_weights, num_rows, kernel_id, key_dim, out_stats);
+    return 0;
+}
+
+SD_SIMD_API void sd_kwta_separate_f32(
+    const float *raw_k,
+    int32_t dim,
+    int32_t k_active,
+    float *out_k
+) {
+    if (!raw_k || !out_k || dim <= 0) {
+        return;
+    }
+    if (k_active >= dim) {
+        float n2 = sd_dot_f32_fast(raw_k, raw_k, dim);
+        float inv_n = (n2 > 1e-16f) ? (1.0f / sqrtf(n2)) : 0.0f;
+        for (int32_t i = 0; i < dim; ++i) {
+            out_k[i] = raw_k[i] * inv_n;
+        }
+        return;
+    }
+    if (k_active < 1) k_active = 1;
+
+    /* Exact deterministic top-k magnitude selection using a small min-heap of size k_active */
+    int32_t stack_idx[256];
+    float stack_val[256];
+    int32_t *h_idx = (k_active <= 256) ? stack_idx : (int32_t *)malloc((size_t)k_active * sizeof(int32_t));
+    float *h_val = (k_active <= 256) ? stack_val : (float *)malloc((size_t)k_active * sizeof(float));
+    if (!h_idx || !h_val) {
+        if (k_active > 256) {
+            free(h_idx);
+            free(h_val);
+        }
+        return;
+    }
+
+    int32_t heap_sz = 0;
+    for (int32_t i = 0; i < dim; ++i) {
+        float av = fabsf(raw_k[i]);
+        if (heap_sz < k_active) {
+            int32_t pos = heap_sz++;
+            h_idx[pos] = i;
+            h_val[pos] = av;
+            while (pos > 0) {
+                int32_t par = (pos - 1) >> 1;
+                if (h_val[par] <= h_val[pos]) break;
+                float tv = h_val[par]; h_val[par] = h_val[pos]; h_val[pos] = tv;
+                int32_t ti = h_idx[par]; h_idx[par] = h_idx[pos]; h_idx[pos] = ti;
+                pos = par;
+            }
+        } else if (av > h_val[0]) {
+            h_idx[0] = i;
+            h_val[0] = av;
+            int32_t pos = 0;
+            for (;;) {
+                int32_t l = (pos << 1) + 1;
+                int32_t r = l + 1;
+                int32_t sm = pos;
+                if (l < heap_sz && h_val[l] < h_val[sm]) sm = l;
+                if (r < heap_sz && h_val[r] < h_val[sm]) sm = r;
+                if (sm == pos) break;
+                float tv = h_val[pos]; h_val[pos] = h_val[sm]; h_val[sm] = tv;
+                int32_t ti = h_idx[pos]; h_idx[pos] = h_idx[sm]; h_idx[sm] = ti;
+                pos = sm;
+            }
+        }
+    }
+
+    memset(out_k, 0, (size_t)dim * sizeof(float));
+    float n2 = 0.0f;
+    for (int32_t m = 0; m < heap_sz; ++m) {
+        int32_t idx = h_idx[m];
+        float v = raw_k[idx];
+        out_k[idx] = v;
+        n2 += v * v;
+    }
+    if (n2 > 1e-16f) {
+        float inv_n = 1.0f / sqrtf(n2);
+        for (int32_t m = 0; m < heap_sz; ++m) {
+            out_k[h_idx[m]] *= inv_n;
+        }
+    }
+    if (k_active > 256) {
+        free(h_idx);
+        free(h_val);
+    }
+}
+
+SD_SIMD_API void sd_project_kwta_f32(
+    const float *g,
+    const float *W_e_T,
+    int32_t frame_dim,
+    int32_t key_dim,
+    int32_t k_active,
+    int32_t separate,
+    float *out_k
+) {
+    if (!g || !W_e_T || !out_k || frame_dim <= 0 || key_dim <= 0) {
+        return;
+    }
+    float stack_raw[256];
+    float *raw = (key_dim <= 256) ? stack_raw : (float *)malloc((size_t)key_dim * sizeof(float));
+    if (!raw) {
+        return;
+    }
+    for (int32_t j = 0; j < key_dim; ++j) {
+        raw[j] = sd_dot_f32_fast(g, W_e_T + (size_t)j * (size_t)frame_dim, frame_dim);
+    }
+    if (separate) {
+        sd_kwta_separate_f32(raw, key_dim, k_active, out_k);
+    } else {
+        float n2 = sd_dot_f32_fast(raw, raw, key_dim);
+        float inv_n = (n2 > 1e-16f) ? (1.0f / sqrtf(n2)) : 0.0f;
+        for (int32_t j = 0; j < key_dim; ++j) {
+            out_k[j] = raw[j] * inv_n;
+        }
+    }
+    if (key_dim > 256) {
+        free(raw);
+    }
+}
+
+SD_SIMD_API void sd_bilinear_grid_readout_f32(
+    const float *fields,
+    const float *phases,
+    int32_t num_scales,
+    int32_t phases_per_scale,
+    int32_t grid_h,
+    int32_t grid_w,
+    float v_norm,
+    float a_norm,
+    float *out_vec
+) {
+    if (!fields || !phases || !out_vec || num_scales <= 0 || phases_per_scale <= 0 || grid_h <= 1 || grid_w <= 1) {
+        return;
+    }
+    int32_t out_dim = num_scales * phases_per_scale;
+    size_t plane_sz = (size_t)grid_h * (size_t)grid_w;
+    float fh = (float)grid_h;
+    float fw = (float)grid_w;
+    float n2 = 0.0f;
+
+    for (int32_t s = 0; s < num_scales; ++s) {
+        const float *plane = fields + (size_t)s * plane_sz;
+        for (int32_t p = 0; p < phases_per_scale; ++p) {
+            int32_t uid = s * phases_per_scale + p;
+            float dv = v_norm - phases[uid * 2];
+            float da = a_norm - phases[uid * 2 + 1];
+            /* Wrap cleanly onto [0, 1) torus */
+            dv = dv - floorf(dv);
+            da = da - floorf(da);
+            float fx = dv * fw;
+            float fy = da * fh;
+            int32_t x0 = (int32_t)floorf(fx) % grid_w;
+            int32_t y0 = (int32_t)floorf(fy) % grid_h;
+            if (x0 < 0) x0 += grid_w;
+            if (y0 < 0) y0 += grid_h;
+            int32_t x1 = (x0 + 1 == grid_w) ? 0 : (x0 + 1);
+            int32_t y1 = (y0 + 1 == grid_h) ? 0 : (y0 + 1);
+            float wx = fx - floorf(fx);
+            float wy = fy - floorf(fy);
+
+            float v00 = plane[(size_t)y0 * (size_t)grid_w + (size_t)x0];
+            float v01 = plane[(size_t)y0 * (size_t)grid_w + (size_t)x1];
+            float v10 = plane[(size_t)y1 * (size_t)grid_w + (size_t)x0];
+            float v11 = plane[(size_t)y1 * (size_t)grid_w + (size_t)x1];
+            float val = (v00 * (1.0f - wx) + v01 * wx) * (1.0f - wy)
+                      + (v10 * (1.0f - wx) + v11 * wx) * wy;
+            out_vec[uid] = val;
+            n2 += val * val;
+        }
+    }
+    if (n2 > 1e-16f) {
+        float inv_n = 1.0f / sqrtf(n2);
+        for (int32_t i = 0; i < out_dim; ++i) {
+            out_vec[i] *= inv_n;
+        }
+    }
+}
+
+SD_SIMD_API void sd_grid_step_f32(
+    const float *post_fields,
+    const float *post_phases,
+    int32_t n_post_scales,
+    const float *ant_fields,
+    const float *ant_phases,
+    int32_t n_ant_scales,
+    int32_t phases_per_scale,
+    int32_t grid_h,
+    int32_t grid_w,
+    float vf,
+    float af,
+    float vs,
+    float as_,
+    float ant_zoom,
+    float sqrt_pw,
+    float sqrt_aw,
+    float transition_lr,
+    int32_t has_prev,
+    float prev_vf,
+    float prev_af,
+    float prev_pred_v,
+    float prev_pred_a,
+    const float *prev_grid,
+    float *w_trans,
+    float *out_post,
+    float *out_ant,
+    float *out_comb,
+    float *out_scalars
+) {
+    int32_t post_dim = n_post_scales * phases_per_scale;
+    int32_t ant_dim = n_ant_scales * phases_per_scale;
+    int32_t comb_dim = post_dim + ant_dim;
+
+    sd_bilinear_grid_readout_f32(
+        post_fields, post_phases, n_post_scales, phases_per_scale, grid_h, grid_w,
+        0.5f * (vf + 1.0f), af, out_post
+    );
+    sd_bilinear_grid_readout_f32(
+        ant_fields, ant_phases, n_ant_scales, phases_per_scale, grid_h, grid_w,
+        0.5f * (vs + 1.0f) * ant_zoom, as_ * ant_zoom, out_ant
+    );
+
+    float n2 = 0.0f;
+    for (int32_t i = 0; i < post_dim; ++i) {
+        float v = sqrt_pw * out_post[i];
+        out_comb[i] = v;
+        n2 += v * v;
+    }
+    for (int32_t i = 0; i < ant_dim; ++i) {
+        float v = sqrt_aw * out_ant[i];
+        out_comb[post_dim + i] = v;
+        n2 += v * v;
+    }
+    if (n2 > 1e-16f) {
+        float inv_n = 1.0f / sqrtf(n2);
+        for (int32_t i = 0; i < comb_dim; ++i) {
+            out_comb[i] *= inv_n;
+        }
+    }
+
+    float pred_err = 0.0f;
+    float dz_mag = 0.0f;
+    float *w0 = w_trans;
+    float *w1 = w_trans + comb_dim;
+    if (has_prev && prev_grid) {
+        float dv = vf - prev_pred_v;
+        float da = af - prev_pred_a;
+        pred_err = sqrtf(dv * dv + da * da);
+        float dz0 = vf - prev_vf;
+        float dz1 = af - prev_af;
+        dz_mag = sqrtf(dz0 * dz0 + dz1 * dz1);
+        float pdz0 = sd_dot_f32_fast(w0, prev_grid, comb_dim);
+        float pdz1 = sd_dot_f32_fast(w1, prev_grid, comb_dim);
+        float denom = sd_dot_f32_fast(prev_grid, prev_grid, comb_dim) + 0.25f;
+        float sc = transition_lr / denom;
+        float g0 = sc * (dz0 - pdz0);
+        float g1 = sc * (dz1 - pdz1);
+        for (int32_t i = 0; i < comb_dim; ++i) {
+            w0[i] = 0.995f * w0[i] + g0 * prev_grid[i];
+            w1[i] = 0.995f * w1[i] + g1 * prev_grid[i];
+        }
+    }
+
+    float pred_v = vf + sd_dot_f32_fast(w0, out_comb, comb_dim);
+    float pred_a = af + sd_dot_f32_fast(w1, out_comb, comb_dim);
+    if (pred_v < -1.0f) pred_v = -1.0f;
+    if (pred_v > 1.0f) pred_v = 1.0f;
+    if (pred_a < 0.0f) pred_a = 0.0f;
+    if (pred_a > 1.0f) pred_a = 1.0f;
+
+    out_scalars[0] = pred_err;
+    out_scalars[1] = dz_mag;
+    out_scalars[2] = pred_v;
+    out_scalars[3] = pred_a;
+}
+
+SD_SIMD_API void sd_temt_path_step_f32(
+    const float *e_in,
+    const float *W_a_T,
+    const float *anchor,
+    float anchor_blend,
+    int32_t dim,
+    float *e_out
+) {
+    if (!e_in || !W_a_T || !e_out || dim <= 0) {
+        return;
+    }
+    float n2 = 0.0f;
+    float b = anchor_blend;
+    if (b < 0.0f) b = 0.0f;
+    if (b > 1.0f) b = 1.0f;
+    float one_m_b = 1.0f - b;
+    int32_t do_blend = (anchor != NULL && b > 0.0f) ? 1 : 0;
+
+    for (int32_t j = 0; j < dim; ++j) {
+        float v = tanhf(sd_dot_f32_fast(e_in, W_a_T + (size_t)j * (size_t)dim, dim));
+        if (do_blend) {
+            v = one_m_b * v + b * anchor[j];
+        }
+        e_out[j] = v;
+        n2 += v * v;
+    }
+    if (n2 > 1e-16f) {
+        float inv_n = 1.0f / sqrtf(n2);
+        for (int32_t j = 0; j < dim; ++j) {
+            e_out[j] *= inv_n;
+        }
+    }
+}

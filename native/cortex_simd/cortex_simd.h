@@ -212,6 +212,174 @@ SD_SIMD_API void sd_fused_gauss_bg_step(
     double *out_buf
 );
 
+/* -------------------------------------------------------------------------
+ * 4. PR-11 TEM-t Gated Delta Rule-2, Larimar, UHN, k-WTA & Emergent Grid SIMD
+ * ------------------------------------------------------------------------- */
+
+/* UHN similarity kernel IDs */
+#define SD_UHN_EUCLIDEAN  0
+#define SD_UHN_MANHATTAN  1
+#define SD_UHN_DOT        2
+
+/*
+ * Gated Delta Rule-2 (arXiv:2605.22791v2) & Larimar (arXiv:2403.11901)
+ * decoupled erase/write rank-1 memory update / selective one-shot forget.
+ * Returns 0 on success, 1 on non-finite/degenerate key input (zero mutation).
+ */
+SD_SIMD_API int32_t sd_gdn2_step_f32(
+    float *S,
+    const float *k,
+    const float *z,
+    const float *alpha_decay,
+    const float *b_erase,
+    const float *w_write,
+    float alpha_sign,
+    float beta_erase_scalar,
+    float gamma_write_scalar,
+    int32_t value_dim,
+    int32_t key_dim,
+    float *out_readout_r,
+    float *out_residual_norm
+);
+
+/* Fast SIMD matrix-vector readout: out_r = S @ k (value_dim x key_dim). */
+SD_SIMD_API int32_t sd_gdn2_readout_f32(
+    const float *S,
+    const float *k,
+    int32_t value_dim,
+    int32_t key_dim,
+    float *out_r
+);
+
+/*
+ * Universal Hopfield Network (Millidge et al. 2023) retrieval with fused
+ * exponential separation (softmax), Value/Frame readout, and stats summary:
+ *   out_stats[6] (optional): [top1_idx, top2_idx, top1_fam, top2_fam, norm_entropy, unused]
+ * Returns 0 on success, 1 on non-finite query.
+ */
+SD_SIMD_API int32_t sd_uhn_retrieve_f32(
+    const float *q,
+    const float *K_mat,
+    const float *V_mat,
+    const float *F_mat,
+    int32_t num_rows,
+    int32_t key_dim,
+    int32_t value_dim,
+    int32_t frame_dim,
+    int32_t kernel_id,
+    float beta,
+    float *out_sims,
+    float *out_weights,
+    float *out_evoked_v,
+    float *out_completed_g,
+    float *out_stats
+);
+
+/*
+ * Fused dual-path PFC + EC Universal Hopfield Network retrieval in one SIMD pass:
+ *   sim_i = pfc_weight * UHN(q_k, K_i) + (1 - pfc_weight) * (0.6*UHN(x_u, V_i) + 0.4*UHN(k_cue, K_i))
+ * Computes softmax(beta * sim), unit-normalized evoked_v, completed_g, and out_stats[6].
+ */
+SD_SIMD_API int32_t sd_uhn_dual_retrieve_f32(
+    const float *q_k,
+    const float *x_u,
+    const float *k_cue,
+    const float *K_mat,
+    const float *V_mat,
+    const float *F_mat,
+    int32_t num_rows,
+    int32_t key_dim,
+    int32_t value_dim,
+    int32_t frame_dim,
+    int32_t kernel_id,
+    float pfc_weight,
+    float beta,
+    float *out_sims,
+    float *out_weights,
+    float *out_evoked_v,
+    float *out_completed_g,
+    float *out_stats
+);
+
+/* Dentate-Gyrus k-WTA sparse pattern separation + L2 unit normalization. */
+SD_SIMD_API void sd_kwta_separate_f32(
+    const float *raw_k,
+    int32_t dim,
+    int32_t k_active,
+    float *out_k
+);
+
+/* Fused frame projection (g @ W_e) + optional k-WTA sparse separation + unit norm. */
+SD_SIMD_API void sd_project_kwta_f32(
+    const float *g,
+    const float *W_e_T,
+    int32_t frame_dim,
+    int32_t key_dim,
+    int32_t k_active,
+    int32_t separate,
+    float *out_k
+);
+
+/* Toroidal 2D bilinear readout across emergent Sorscher grid fields + unit norm. */
+SD_SIMD_API void sd_bilinear_grid_readout_f32(
+    const float *fields,
+    const float *phases,
+    int32_t num_scales,
+    int32_t phases_per_scale,
+    int32_t grid_h,
+    int32_t grid_w,
+    float v_norm,
+    float a_norm,
+    float *out_vec
+);
+
+/*
+ * Fused HippocampalLongAxisGrid step:
+ *   Evaluates posterior + anterior bilinear readouts, combines & normalizes g_affect,
+ *   updates online transition weights W_trans (2 x combined_dim), and forecasts next (V, A).
+ *   out_scalars[4]: [pred_err_norm, dz_mag, pred_v, pred_a].
+ */
+SD_SIMD_API void sd_grid_step_f32(
+    const float *post_fields,
+    const float *post_phases,
+    int32_t n_post_scales,
+    const float *ant_fields,
+    const float *ant_phases,
+    int32_t n_ant_scales,
+    int32_t phases_per_scale,
+    int32_t grid_h,
+    int32_t grid_w,
+    float vf,
+    float af,
+    float vs,
+    float as_,
+    float ant_zoom,
+    float sqrt_pw,
+    float sqrt_aw,
+    float transition_lr,
+    int32_t has_prev,
+    float prev_vf,
+    float prev_af,
+    float prev_pred_v,
+    float prev_pred_a,
+    const float *prev_grid,
+    float *w_trans,
+    float *out_post,
+    float *out_ant,
+    float *out_comb,
+    float *out_scalars
+);
+
+/* Recursive entorhinal path integrator: e_out = norm(tanh(e_in @ W_a)) + anchor blend. */
+SD_SIMD_API void sd_temt_path_step_f32(
+    const float *e_in,
+    const float *W_a_T,
+    const float *anchor,
+    float anchor_blend,
+    int32_t dim,
+    float *e_out
+);
+
 #ifdef __cplusplus
 }
 #endif

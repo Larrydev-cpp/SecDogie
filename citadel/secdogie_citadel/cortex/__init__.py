@@ -91,11 +91,18 @@ from .ternary_core import (
 
 # isort: split
 from .affective_grid import (
+    DEFAULT_ANTERIOR_K_PEAKS,
     DEFAULT_ANTERIOR_SCALES,
+    DEFAULT_GRID_RESOLUTION,
     DEFAULT_PHASES_PER_SCALE,
+    DEFAULT_POSTERIOR_K_PEAKS,
     DEFAULT_POSTERIOR_SCALES,
     AffectiveGridState,
     HippocampalLongAxisGrid,
+    SorscherEmergenceReport,
+    build_isotropic_autocorr_fft,
+    compute_gridness_and_harmonics,
+    emerge_hexagonal_grid_field,
     eval_hex_grid_module,
     hexagonal_wavevectors,
     measure_sixfold_symmetry_ratio,
@@ -271,6 +278,12 @@ from .hrm_recurrent import (
     HRMRecurrentCore,
     HRMTickTrace,
 )
+from .larimar_adapter import (
+    LarimarForgetReceipt,
+    LarimarInjectionResult,
+    LarimarMemoryAdapter,
+    LarimarWriteReceipt,
+)
 from .markov_blanket import (
     RUNTIME_BROWSER_WASM,
     RUNTIME_CLOUDFLARE_WORKER,
@@ -413,6 +426,9 @@ from .temt_memory import (
     DEFAULT_PARTNER_DIM,
     DEFAULT_TASK_DIM,
     DEFAULT_VALUE_DIM,
+    UHN_KERNEL_DOT,
+    UHN_KERNEL_EUCLIDEAN,
+    UHN_KERNEL_MANHATTAN,
     HippocampalKVTrace,
     PathIntegrator,
     StructuralReferenceFrame,
@@ -421,6 +437,9 @@ from .temt_memory import (
     TEMTHippocampalMemory,
     TEMTRecallHit,
     TEMTRecallResult,
+    gdn2_readout,
+    gdn2_step,
+    uhn_retrieve,
 )
 from .verifier_loop import (
     GRID_PRIMITIVES,
@@ -829,4 +848,21 @@ __all__ = [
     "eval_hex_grid_module",
     "hexagonal_wavevectors",
     "measure_sixfold_symmetry_ratio",
+    "DEFAULT_ANTERIOR_K_PEAKS",
+    "DEFAULT_GRID_RESOLUTION",
+    "DEFAULT_POSTERIOR_K_PEAKS",
+    "LarimarForgetReceipt",
+    "LarimarInjectionResult",
+    "LarimarMemoryAdapter",
+    "LarimarWriteReceipt",
+    "SorscherEmergenceReport",
+    "UHN_KERNEL_DOT",
+    "UHN_KERNEL_EUCLIDEAN",
+    "UHN_KERNEL_MANHATTAN",
+    "build_isotropic_autocorr_fft",
+    "compute_gridness_and_harmonics",
+    "emerge_hexagonal_grid_field",
+    "gdn2_readout",
+    "gdn2_step",
+    "uhn_retrieve",
 ]
