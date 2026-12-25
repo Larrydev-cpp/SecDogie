@@ -90,6 +90,16 @@ from .ternary_core import (
 )
 
 # isort: split
+from .affective_grid import (
+    DEFAULT_ANTERIOR_SCALES,
+    DEFAULT_PHASES_PER_SCALE,
+    DEFAULT_POSTERIOR_SCALES,
+    AffectiveGridState,
+    HippocampalLongAxisGrid,
+    eval_hex_grid_module,
+    hexagonal_wavevectors,
+    measure_sixfold_symmetry_ratio,
+)
 from .azr_selfplay import (
     AZRCandidate,
     AZRCodeTripletProposer,
@@ -192,6 +202,12 @@ from .dynamic_manifold import (
     DynamicLowRankMetric,
     DynamicRecallHit,
     ReconsolidationResult,
+)
+from .evb_replay import (
+    EVBSWRReplayer,
+    ReplayDirection,
+    SWRBurstReport,
+    SWRReplayEvent,
 )
 from .frontier_reasoner import (
     DEFAULT_LATENT_DIM,
@@ -390,6 +406,21 @@ from .socratic_arc import (
     SafetyCheckResult,
     find_forbidden_pixel_key,
     strip_pixel_payload,
+)
+from .temt_memory import (
+    DEFAULT_AFFECT_DIM,
+    DEFAULT_KEY_DIM,
+    DEFAULT_PARTNER_DIM,
+    DEFAULT_TASK_DIM,
+    DEFAULT_VALUE_DIM,
+    HippocampalKVTrace,
+    PathIntegrator,
+    StructuralReferenceFrame,
+    TEMTAttentionOutput,
+    TEMTHippocampalBridge,
+    TEMTHippocampalMemory,
+    TEMTRecallHit,
+    TEMTRecallResult,
 )
 from .verifier_loop import (
     GRID_PRIMITIVES,
@@ -773,4 +804,29 @@ __all__ = [
     "UnverifiedAnchorCandidate",
     "VERIFIED_TARGET_STORES",
     "enforce_epistemic_write_barrier",
+    "DEFAULT_AFFECT_DIM",
+    "DEFAULT_ANTERIOR_SCALES",
+    "DEFAULT_KEY_DIM",
+    "DEFAULT_PARTNER_DIM",
+    "DEFAULT_PHASES_PER_SCALE",
+    "DEFAULT_POSTERIOR_SCALES",
+    "DEFAULT_TASK_DIM",
+    "DEFAULT_VALUE_DIM",
+    "AffectiveGridState",
+    "EVBSWRReplayer",
+    "HippocampalKVTrace",
+    "HippocampalLongAxisGrid",
+    "PathIntegrator",
+    "ReplayDirection",
+    "StructuralReferenceFrame",
+    "SWRBurstReport",
+    "SWRReplayEvent",
+    "TEMTAttentionOutput",
+    "TEMTHippocampalBridge",
+    "TEMTHippocampalMemory",
+    "TEMTRecallHit",
+    "TEMTRecallResult",
+    "eval_hex_grid_module",
+    "hexagonal_wavevectors",
+    "measure_sixfold_symmetry_ratio",
 ]

@@ -38,6 +38,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from ..cortex.affective_grid import AffectiveGridState, HippocampalLongAxisGrid
 from ..cortex.provenance import TAINT_LOCAL_PRIVATE
 
 
@@ -219,6 +220,7 @@ class CoupledAffectiveSnapshot:
     perceived_other: PerceivedOtherAffectState
     gain_field: CognitiveGainField
     step_count: int
+    grid_state: AffectiveGridState | None = None
     taint_local_private: int = 1
     taint_flags: int = TAINT_LOCAL_PRIVATE
 
@@ -227,7 +229,7 @@ class CoupledAffectiveSnapshot:
             raise ValueError("CoupledAffectiveSnapshot.taint_local_private must remain 1 (Red Line R5)")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "self_affect": self.self_affect.to_dict(),
             "perceived_other": self.perceived_other.to_dict(),
             "gain_field": self.gain_field.to_dict(),
@@ -235,6 +237,9 @@ class CoupledAffectiveSnapshot:
             "taint_local_private": 1,
             "taint_flags": int(self.taint_flags) | TAINT_LOCAL_PRIVATE,
         }
+        if self.grid_state is not None:
+            out["grid_state"] = self.grid_state.to_dict()
+        return out
 
 
 class CoupledAffectiveField:
@@ -254,6 +259,7 @@ class CoupledAffectiveField:
         self.damping_k = _clamp(damping_k, 0.0, 0.50)
         self.other_tau_fast = max(1.1, float(other_tau_fast))
         self.other_tau_slow = max(self.other_tau_fast + 2.0, float(other_tau_slow))
+        self.hex_grid = HippocampalLongAxisGrid()
 
         self._prev_error: float = 0.0
         self._error_slope: float = 0.0
@@ -289,6 +295,7 @@ class CoupledAffectiveField:
         self._oa_slow = 0.20
         self._other_pressure = 0.0
         self._step_count = 0
+        self.hex_grid.reset()
 
     def _compute_gain_field(
         self,
@@ -366,6 +373,7 @@ class CoupledAffectiveField:
             perceived_other=o_state,
             gain_field=gain,
             step_count=self._step_count,
+            grid_state=self.hex_grid.last_state,
         )
 
     def step(
@@ -483,11 +491,18 @@ class CoupledAffectiveField:
             pressure_index=self._other_pressure,
         )
         gain = self._compute_gain_field(s_state, o_state, homeostatic_damp=homeostatic_damp)
+        grid_state = self.hex_grid.step(
+            valence_fast=self._sv_fast,
+            arousal_fast=self._sa_fast,
+            valence_slow=self._sv_slow,
+            arousal_slow=self._sa_slow,
+        )
         return CoupledAffectiveSnapshot(
             self_affect=s_state,
             perceived_other=o_state,
             gain_field=gain,
             step_count=self._step_count,
+            grid_state=grid_state,
         )
 
     def continuous_policy_modulation(self, *, base_directness: float = 0.70, base_rigor: float = 0.70) -> dict[str, float]:
