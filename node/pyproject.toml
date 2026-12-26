@@ -9,7 +9,7 @@ description = "The resident secdogie node: a DID-authenticated transport, the op
 requires-python = ">=3.10"
 license = { text = "MIT" }
 # Assembly only: every piece comes from these packages.
-dependencies = ["secdogie-identity", "secdogie-transport", "secdogie-citadel", "secdogie-dialogue", "secdogie-policy"]
+dependencies = ["secdogie-identity", "secdogie-transport", "secdogie-citadel", "secdogie-dialogue", "secdogie-policy", "secdogie-life"]
 
 [project.optional-dependencies]
 # The real agent loop (what a goal actually runs). Without it the node still
