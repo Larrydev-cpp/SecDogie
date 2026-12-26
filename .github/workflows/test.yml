@@ -10,7 +10,12 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # --- Lint: one ruff pass over every Python component (rules in ruff.toml) --
@@ -37,12 +42,17 @@ jobs:
             needs_identity: true   # so desktop harness Gate 2 Ed25519 tests run (not skip)
             needs_citadel: true    # so desktop harness action_gate & 152B macro tests run (not skip)
           - dir: identity   # DID signing (@Larryx); pynacl comes as a hard dep
-          - dir: citadel    # signed event journal + DAG goal tree
+          - dir: citadel    # signed event journal + DAG goal tree + neuromodulatory/TEM-t cortex
             needs_identity: true
             needs_agent: true      # so the real-loop M3 wiring tests run (not skip)
-          - dir: transport  # P2P-ready peer/session/endpoint model
-            extras: "[webrtc]"  # so the WebRTC pairing / mesh tests run (not skip)
+            needs_life: true       # so LifeDaemon integration tests (PR-7..PR-11) run
+          - dir: transport  # P2P-ready QUIC + Ed25519 peer/session/endpoint model
             needs_identity: true
+            needs_citadel: true    # so QUIC verified skill-transfer tests run
+            needs_policy: true
+            needs_dialogue: true
+            needs_life: true
+            needs_node: true
           - dir: fleet      # protocol/coordinator are pure; a node needs the agent it drives
             needs_agent: true
             needs_identity: true   # so the DID-signed secure-transport tests run (not skip)
@@ -78,28 +88,36 @@ jobs:
         working-directory: ${{ matrix.dir }}
         run: |
           python -m pip install --upgrade pip
-          if [ "${{ matrix.needs_agent }}" = "true" ]; then
-            pip install -e ../agent
-          fi
+          PKGS=()
           if [ "${{ matrix.needs_identity }}" = "true" ]; then
-            pip install -e ../identity
+            PKGS+=(-e ../identity)
+          fi
+          if [ "${{ matrix.needs_agent }}" = "true" ]; then
+            PKGS+=(-e ../agent)
           fi
           if [ "${{ matrix.needs_citadel }}" = "true" ]; then
-            pip install -e ../citadel
+            PKGS+=(-e ../citadel)
           fi
           if [ "${{ matrix.needs_transport }}" = "true" ]; then
-            pip install -e ../transport
+            PKGS+=(-e ../transport)
           fi
           if [ "${{ matrix.needs_fleet }}" = "true" ]; then
-            pip install -e ../fleet
+            PKGS+=(-e ../fleet)
           fi
           if [ "${{ matrix.needs_policy }}" = "true" ]; then
-            pip install -e ../policy
+            PKGS+=(-e ../policy)
           fi
           if [ "${{ matrix.needs_dialogue }}" = "true" ]; then
-            pip install -e "../dialogue[tui]"
+            PKGS+=(-e "../dialogue[tui]")
           fi
-          pip install -e ".${{ matrix.extras }}" pytest
+          if [ "${{ matrix.needs_life }}" = "true" ]; then
+            PKGS+=(-e ../life)
+          fi
+          if [ "${{ matrix.needs_node }}" = "true" ]; then
+            PKGS+=(-e ../node)
+          fi
+          PKGS+=(-e ".${{ matrix.extras }}" pytest)
+          pip install "${PKGS[@]}"
 
       - name: Test
         working-directory: ${{ matrix.dir }}
@@ -111,33 +129,6 @@ jobs:
         if: matrix.dir == 'agent'
         working-directory: agent
         run: python -m secdogie_agent.scenario_runner ../fixtures/cad --all
-
-  # --- Signaling gateway unit tests (plain Node, no browser/Playwright deps) --
-  webrtc-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Syntax check (gateway + peer client)
-        working-directory: webrtc
-        run: |
-          node --check signaling/worker.js
-          node --check client/web_peer.js
-          node --check client/pairing.js
-          node --check client/keystore.js
-          node --check client/meshlink.js
-          node --check client/frames.js
-          node --check client/mesh.js
-          node --check pair.js
-          node --check mesh-page.js
-
-      - name: Test (gateway, and pairing against the Python golden vectors)
-        working-directory: webrtc
-        run: npm test
 
   # --- Offline Training & AZR Self-Play: ETL + 1.58-bit STE + SDT158 v2 + AZR ---
   training-tests:

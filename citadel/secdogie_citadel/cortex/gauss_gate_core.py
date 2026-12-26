@@ -430,33 +430,34 @@ def _try_autobuild_simd_lib() -> Path | None:
         out_path = simd_dir / "libsecdogie_cortex_simd.so"
         shared_flag = "-shared"
     tmp_path = simd_dir / f".libsecdogie_cortex_simd.{os.getpid()}.tmp"
-    cmd = [
-        cc,
-        "-std=c11",
-        "-O3",
-        "-march=native",
-        "-fno-math-errno",
-        "-fno-trapping-math",
-        "-fPIC",
-        shared_flag,
-        str(src),
-        "-lm",
-        "-o",
-        str(tmp_path),
-    ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=15.0, check=False)
-        if proc.returncode == 0 and tmp_path.is_file():
-            os.replace(tmp_path, out_path)
-            return out_path
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    for arch_flags in (("-march=native",), ()):
+        cmd = [
+            cc,
+            "-std=c11",
+            "-O3",
+            *arch_flags,
+            "-fno-math-errno",
+            "-fno-trapping-math",
+            "-fPIC",
+            shared_flag,
+            str(src),
+            "-lm",
+            "-o",
+            str(tmp_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=15.0, check=False)
+            if proc.returncode == 0 and tmp_path.is_file():
+                os.replace(tmp_path, out_path)
+                return out_path
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
     return None
 
 
