@@ -8,8 +8,8 @@ version = "0.5.0"
 description = "A P2P-ready peer/session/endpoint transport model: upper layers depend on an authenticated peer session (a DID bound to a transport key) instead of a hub socket."
 requires-python = ">=3.10"
 license = { text = "MIT" }
-# Peer identity comes from a verified DID<->transport binding.
-dependencies = ["secdogie-identity"]
+# Peer identity comes from a verified DID<->transport binding; QUIC 1-RTT uses X25519 + ChaCha20Poly1305 + HKDF.
+dependencies = ["secdogie-identity", "cryptography>=42.0"]
 
 [project.optional-dependencies]
 # Native QUIC peer transport acceleration (optional; pure-Python RFC 9000 framed QUIC works out of the box).

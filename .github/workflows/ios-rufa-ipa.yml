@@ -2,11 +2,12 @@ name: rufa-ios-ipa
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 concurrency:
-  group: rufa-ios-ipa-${{ github.ref }}
+  group: rufa-ios-ipa-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

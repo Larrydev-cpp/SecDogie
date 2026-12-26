@@ -60,6 +60,7 @@ from secdogie_citadel.cortex import (
     Hippocampus,
     HippoPPRGraph,
     InquiryIntent,
+    LarimarMemoryAdapter,
     LowRankGaussianManifold,
     MarkovBlanketProbe,
     MeshDiscoveryReport,
@@ -465,6 +466,11 @@ class LifeDaemon:
             value_dim=self.cortex.dim,
         )
         self.temt_bridge = TEMTHippocampalBridge(self.temt_memory)
+        self.larimar_adapter = LarimarMemoryAdapter(
+            self.temt_memory,
+            write_barrier=self.write_barrier,
+            identity_or_seed=self.identity,
+        )
         self.swr_replayer = EVBSWRReplayer(
             temt_memory=self.temt_memory,
             dynamic_manifold=self.dynamic_manifold,
@@ -2167,6 +2173,7 @@ class LifeDaemon:
             self.anchor_store.prune_unverified_candidates(current_tick=self.cycle_count)
             self.working_memory.other_trait_map.consolidate_sleep()
             self.dynamic_manifold.sleep_relax_velocities()
+            self.affective_grid.consolidate_sleep(steps=20)
             sensory = (
                 sensory_override
                 if sensory_override is not None
