@@ -380,6 +380,59 @@ SD_SIMD_API void sd_temt_path_step_f32(
     float *e_out
 );
 
+/* -------------------------------------------------------------------------
+ * 5. PR-12 GeoSteer Hyperspherical Rotation, Border-Cell Reset & Dual-Band Gate
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Norm-preserving hyperspherical geodesic rotation (GeoSteer, arXiv:2609.10658v1):
+ *   Rotates h along the great circle toward orthogonalized v_dir by angle_rad,
+ *   preserving ||out_h||_2 == ||h||_2 (and RMSNorm) to float32 precision.
+ * Returns 0 on success, 1 on non-finite input (copies h unchanged fail-closed).
+ */
+SD_SIMD_API int32_t sd_geosteer_rotate_f32(
+    const float *h,
+    const float *v_dir,
+    float angle_rad,
+    int32_t dim,
+    float *out_h
+);
+
+/*
+ * Direction-dependent Border-Cell Reset (Hardcastle et al. 2015 / Peng et al. 2025):
+ *   Triggers phase/attractor snap toward anchor_coord ONLY when
+ *   cos(heading_vec, boundary_normal) >= dir_thresh.
+ *   out_scalars[4] (optional): [triggered (0/1), dir_align, pre_drift, post_drift].
+ * Returns 0 on success, 1 on non-finite input (fail-closed, zero mutation).
+ */
+SD_SIMD_API int32_t sd_border_reset_f32(
+    const float *e_state,
+    const float *anchor_coord,
+    const float *boundary_normal,
+    const float *heading_vec,
+    float reset_gain,
+    float dir_thresh,
+    int32_t dim,
+    float *out_e,
+    float *out_scalars
+);
+
+/*
+ * Amygdala-Hippocampus Dual-Band Pattern Separation & Phase Gate
+ * (Zheng et al. 2019 theta/alpha multiplexing + Costa et al. 2022 1.67 rad phase):
+ *   out_scalars[4]: [accepted (0/1), margin, eff_floor, phase_remember_gain].
+ * Returns 0 on success, 1 on non-finite input (fail-closed reject).
+ */
+SD_SIMD_API int32_t sd_dual_band_gate_f32(
+    float top1_sim,
+    float top2_sim,
+    float theta_coherence,
+    float alpha_suppression,
+    float phase_rad,
+    float base_margin,
+    float *out_scalars
+);
+
 #ifdef __cplusplus
 }
 #endif

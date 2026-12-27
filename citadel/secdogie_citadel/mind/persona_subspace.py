@@ -132,6 +132,34 @@ class DecodedInputResult:
     taint_local_private: int = 1
 
 
+@dataclass(frozen=True)
+class PragmaticDecodeResult:
+    """Right-frontotemporal social-pragmatic / irony decoding result (Younes 2022; Gainotti 2019; Carvajal 2020).
+
+    Explicitly decoupled from non-conscious BLA amygdala salience tagging (Inman 2018; LeDoux 2017):
+    sarcasm/irony inversion is computed from literal-vs-cortical-affective incongruence + partner
+    social-semantic prototypes with bilateral material weighting (never rigid unilateral hardcoding).
+    """
+
+    calibrated_vec: np.ndarray
+    literal_vs_affect_incongruence: float
+    irony_probability: float
+    is_sarcastic_or_ironic: bool
+    pragmatic_mode: str  # "sincere" | "idiom_calibrated" | "ironic_inverted"
+    matched_prototype_id: str
+    frontotemporal_weight: float
+    bilateral_verbal_weight: float
+    amygdala_independent: bool = True
+    taint_local_private: int = 1
+    taint_flags: int = TAINT_LOCAL_PRIVATE
+
+    def __post_init__(self) -> None:
+        if int(self.taint_local_private) != 1:
+            raise ValueError("PragmaticDecodeResult.taint_local_private must remain 1 (Red Line R5)")
+        if not bool(self.amygdala_independent):
+            raise ValueError("PragmaticDecodeResult must remain decoupled from BLA salience tagging")
+
+
 class PersonaSubspaceMemory:
     """Context-conditioned partner prototype subspace with prior-conditioned input decoding.
 
@@ -140,6 +168,9 @@ class PersonaSubspaceMemory:
       debugging, etc.
     - ``decode_input(raw_vec, context_coord)`` calibrates incoming queries via
       ``normalize(u_raw + kappa(c) * Delta_partner(c))`` *before* routing & memory recall.
+    - ``decode_social_pragmatic(...)`` models the right frontotemporal (rATL/OFC/anterior-insula)
+      social-pragmatic pathway for sarcasm/irony decoding with bilateral verbal weighting,
+      strictly decoupled from BLA amygdala arousal tagging.
     - Enforces ``taint_local_private = 1`` (R5) and closed-gate PBWM + ``LOCAL_VERIFIED``
       mutation rules (R6).
     """
@@ -169,6 +200,8 @@ class PersonaSubspaceMemory:
         self._next_idx: int = 0
         self.updates_total: int = 0
         self.decodes_total: int = 0
+        self.pragmatic_decodes_total: int = 0
+        self.irony_inversions_total: int = 0
 
     def __len__(self) -> int:
         return len(self._prototypes)
@@ -430,11 +463,107 @@ class PersonaSubspaceMemory:
             taint_local_private=1,
         )
 
+    def decode_social_pragmatic(
+        self,
+        raw_utterance_vec: Any,
+        *,
+        context_coord: Any = None,
+        literal_valence_vec: Any = None,
+        affective_context_vec: Any = None,
+        valence_axis_vec: Any = None,
+        partner_irony_prior: float | None = None,
+        frontotemporal_integrity: float = 1.0,
+        verbal_material_weight: float = 0.50,
+        irony_threshold: float = 0.55,
+    ) -> PragmaticDecodeResult:
+        """Right-frontotemporal social-pragmatic & sarcasm/irony decoding (zero regex, R2/R5).
+
+        - Strictly decoupled from BLA amygdala salience tags (``amygdala_independent = True``).
+        - Computes literal-vs-cortical-affective incongruence ``max(0, -cos(v_lit, v_ctx))``.
+        - Preserves sincere utterances untouched even under frontotemporal impairment
+          (matching Younes et al. 2022 TASIT Sincere intact vs. Sarcastic collapse).
+        - Integrates bilateral material weighting (Carvajal et al. 2020) rather than hard unilateral gating.
+        """
+        self.pragmatic_decodes_total += 1
+        base = self.decode_input(raw_utterance_vec, context_coord=context_coord)
+        cal = base.calibrated_vec
+        ft_w = _clamp(frontotemporal_integrity, 0.0, 1.0)
+        verb_w = _clamp(verbal_material_weight, 0.0, 1.0)
+        if cal.size == 0:
+            return PragmaticDecodeResult(
+                calibrated_vec=cal,
+                literal_vs_affect_incongruence=0.0,
+                irony_probability=0.0,
+                is_sarcastic_or_ironic=False,
+                pragmatic_mode="sincere",
+                matched_prototype_id=base.matched_prototype_id,
+                frontotemporal_weight=round(ft_w, 6),
+                bilateral_verbal_weight=round(verb_w, 6),
+                amygdala_independent=True,
+                taint_local_private=1,
+            )
+
+        v_lit = _unit_f32(literal_valence_vec)
+        v_ctx = _unit_f32(affective_context_vec)
+        incongruence = 0.0
+        if v_lit is not None and v_ctx is not None and v_lit.size == v_ctx.size:
+            cos_aff = float(np.dot(v_lit, v_ctx))
+            incongruence = _clamp(-cos_aff, 0.0, 1.0)
+
+        prior = (
+            _clamp(partner_irony_prior, 0.0, 1.0)
+            if partner_irony_prior is not None
+            else _clamp(float(base.context_profile.get("metaphor_density", 0.50)), 0.0, 1.0)
+        )
+        # Frontotemporal social-pragmatic pathway scales irony detection; bilateral verbal load modulates subtly
+        irony_prob = _clamp(
+            ft_w * incongruence * (0.65 + 0.45 * prior + 0.15 * (1.0 - verb_w)),
+            0.0,
+            1.0,
+        )
+        is_ironic = irony_prob >= _clamp(irony_threshold, 0.20, 0.95)
+
+        out_vec = cal
+        if is_ironic:
+            self.irony_inversions_total += 1
+            v_axis = _unit_f32(valence_axis_vec)
+            if v_axis is not None and v_axis.size == cal.size:
+                # Householder reflection across semantic valence axis: flips sarcastic surface valence cleanly
+                proj = float(np.dot(cal, v_axis))
+                reflected = (cal - np.float32(2.0 * irony_prob * proj) * v_axis).astype(np.float32)
+                rn = float(np.linalg.norm(reflected))
+                out_vec = (reflected / rn).astype(np.float32) if rn > 1e-8 else cal
+            elif v_ctx is not None and v_ctx.size == cal.size:
+                blended = ((1.0 - 0.65 * irony_prob) * cal + (0.65 * irony_prob) * v_ctx).astype(np.float32)
+                bn = float(np.linalg.norm(blended))
+                out_vec = (blended / bn).astype(np.float32) if bn > 1e-8 else cal
+            mode = "ironic_inverted"
+        elif base.applied_gain > 1e-6:
+            mode = "idiom_calibrated"
+        else:
+            mode = "sincere"
+
+        return PragmaticDecodeResult(
+            calibrated_vec=out_vec,
+            literal_vs_affect_incongruence=round(incongruence, 6),
+            irony_probability=round(irony_prob, 6),
+            is_sarcastic_or_ironic=is_ironic,
+            pragmatic_mode=mode,
+            matched_prototype_id=base.matched_prototype_id,
+            frontotemporal_weight=round(ft_w, 6),
+            bilateral_verbal_weight=round(verb_w, 6),
+            amygdala_independent=True,
+            taint_local_private=1,
+            taint_flags=TAINT_LOCAL_PRIVATE,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "prototype_count": len(self._prototypes),
             "updates_total": int(self.updates_total),
             "decodes_total": int(self.decodes_total),
+            "pragmatic_decodes_total": int(self.pragmatic_decodes_total),
+            "irony_inversions_total": int(self.irony_inversions_total),
             "prototypes": [p.to_dict() for p in self._prototypes.values()],
             "taint_local_private": 1,
             "taint_flags": int(self.taint_flags) | TAINT_LOCAL_PRIVATE,
@@ -446,4 +575,5 @@ __all__ = [
     "DecodedInputResult",
     "PersonaPrototype",
     "PersonaSubspaceMemory",
+    "PragmaticDecodeResult",
 ]

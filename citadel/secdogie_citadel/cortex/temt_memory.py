@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import heapq
 import math
 import struct
 from dataclasses import dataclass, field
@@ -69,6 +70,7 @@ _UHN_KERNEL_TO_ID: dict[str, int] = {
     UHN_KERNEL_MANHATTAN: 1,
     UHN_KERNEL_DOT: 2,
 }
+_UNPACK_4F = struct.Struct("4f").unpack_from
 _UNPACK_6F = struct.Struct("6f").unpack_from
 
 
@@ -97,6 +99,7 @@ _SD_UHN_DUAL_RETRIEVE = (
 _SD_KWTA_SEPARATE = _SIMD_LIB.sd_kwta_separate_f32 if (_SIMD_LIB is not None and hasattr(_SIMD_LIB, "sd_kwta_separate_f32")) else None
 _SD_PROJECT_KWTA = _SIMD_LIB.sd_project_kwta_f32 if (_SIMD_LIB is not None and hasattr(_SIMD_LIB, "sd_project_kwta_f32")) else None
 _SD_PATH_STEP = _SIMD_LIB.sd_temt_path_step_f32 if (_SIMD_LIB is not None and hasattr(_SIMD_LIB, "sd_temt_path_step_f32")) else None
+_SD_BORDER_RESET = _SIMD_LIB.sd_border_reset_f32 if (_SIMD_LIB is not None and hasattr(_SIMD_LIB, "sd_border_reset_f32")) else None
 
 
 def _pr11_simd_lib() -> Any | None:
@@ -407,14 +410,298 @@ class StructuralReferenceFrame:
         )
 
 
+@dataclass(frozen=True)
+class BorderAnchor:
+    """Directional boundary landmark for non-visual attractor reset (Hardcastle 2015 / Peng 2025)."""
+
+    anchor_id: str
+    boundary_normal: np.ndarray  # unit heading direction encountering this boundary
+    anchor_coord: np.ndarray  # verified ground-truth coordinate on unit hypersphere
+    reset_gain: float = 0.90
+    directional_threshold: float = 0.55
+    origin: EpistemicOrigin = EpistemicOrigin.LOCAL_VERIFIED
+
+
+@dataclass(frozen=True)
+class BorderResetEvent:
+    """Deterministic audit record of one directional Border-Cell reset evaluation."""
+
+    triggered: bool
+    anchor_id: str
+    directional_alignment: float
+    pre_reset_drift: float
+    post_reset_drift: float
+    drift_reduction_ratio: float
+    steps_since_last_reset: int
+
+
+def border_reset_step(
+    e_state: np.ndarray,
+    anchor_coord: np.ndarray,
+    boundary_normal: np.ndarray,
+    heading_vec: np.ndarray,
+    *,
+    reset_gain: float = 0.90,
+    directional_threshold: float = 0.55,
+    use_simd: bool = True,
+) -> tuple[np.ndarray, bool, float, float, float, bool]:
+    """Evaluate directional Border-Cell reset via C11 SIMD ``sd_border_reset_f32`` with exact NumPy fallback.
+
+    Returns ``(out_e, triggered, dir_align, pre_drift, post_drift, ok)``.
+    Fail-closed on non-finite input: returns ``(e_state.copy(), False, 0.0, 0.0, 0.0, False)``.
+    """
+    e_c = np.ascontiguousarray(np.asarray(e_state, dtype=np.float32).ravel())
+    a_c = np.ascontiguousarray(np.asarray(anchor_coord, dtype=np.float32).ravel())
+    n_c = np.ascontiguousarray(np.asarray(boundary_normal, dtype=np.float32).ravel())
+    h_c = np.ascontiguousarray(np.asarray(heading_vec, dtype=np.float32).ravel())
+    dim = int(e_c.size)
+    if dim <= 0 or not (a_c.size == n_c.size == h_c.size == dim):
+        return e_c.copy(), False, 0.0, 0.0, 0.0, False
+
+    if use_simd and _SD_BORDER_RESET is not None:
+        out_e = np.empty(dim, dtype=np.float32)
+        sc = np.empty(4, dtype=np.float32)
+        rc = int(
+            _SD_BORDER_RESET(
+                _c_ptr(e_c),
+                _c_ptr(a_c),
+                _c_ptr(n_c),
+                _c_ptr(h_c),
+                float(reset_gain),
+                float(directional_threshold),
+                dim,
+                _c_ptr(out_e),
+                _c_ptr(sc),
+            )
+        )
+        if rc != 0:
+            return e_c.copy(), False, 0.0, 0.0, 0.0, False
+        trig, d_align, pre_d, post_d = _UNPACK_4F(memoryview(sc).cast("B"))
+        return out_e, bool(trig >= 0.5), float(d_align), float(pre_d), float(post_d), True
+
+    # Exact pure-NumPy reference path
+    if (
+        not math.isfinite(float(reset_gain))
+        or not math.isfinite(float(directional_threshold))
+        or not (
+            bool(np.all(np.isfinite(e_c)))
+            and bool(np.all(np.isfinite(a_c)))
+            and bool(np.all(np.isfinite(n_c)))
+            and bool(np.all(np.isfinite(h_c)))
+        )
+    ):
+        return e_c.copy(), False, 0.0, 0.0, 0.0, False
+
+    pre_drift = _fast_norm(e_c - a_c)
+    hh = float(np.dot(h_c, h_c))
+    nn = float(np.dot(n_c, n_c))
+    aa = float(np.dot(a_c, a_c))
+    dir_align = float(np.dot(h_c, n_c)) / math.sqrt(hh * nn) if (hh > 1e-16 and nn > 1e-16) else 0.0
+    g = _clamp(reset_gain, 0.0, 1.0)
+    if dir_align < float(directional_threshold) or g <= 0.0 or aa <= 1e-16:
+        return e_c.copy(), False, dir_align, pre_drift, pre_drift, True
+
+    out_e = ((1.0 - g) * e_c + g * a_c).astype(np.float32)
+    on2 = float(np.dot(out_e, out_e))
+    if on2 > 1e-16:
+        out_e = (out_e * np.float32(1.0 / math.sqrt(on2))).astype(np.float32)
+    post_drift = _fast_norm(out_e - a_c)
+    return out_e, True, dir_align, pre_drift, post_drift, True
+
+
+@dataclass(frozen=True)
+class TopologicalPlaceEdge:
+    """Labeled directed transition in the large-scale topological graph (Bush 2015 / Peer 2021)."""
+
+    src: str
+    dst: str
+    action_label: str
+    metric_cost: float
+    is_wormhole: bool = False
+
+
+@dataclass(frozen=True)
+class TopologicalRouteResult:
+    """Hybrid route combining large-scale topological path with local metric displacement vector."""
+
+    found: bool
+    path: tuple[str, ...]
+    edge_labels: tuple[str, ...]
+    total_cost: float
+    uses_wormhole: bool
+    local_displacement_vec: np.ndarray
+
+
+class TopologicalPlaceGraph:
+    """Supramodal non-visual hybrid spatial layer (Wolbers 2011; Bush 2015; Peer 2021).
+
+    Combines:
+    - **Small-scale local metric vectors**: unit coordinates per verified place allowing
+      direct Euclidean/angular local displacement computation ``normalize(c[next] - c[src])``.
+    - **Large-scale labeled topological graph**: directed weighted edges supporting non-Euclidean
+      wormhole / shortcut transitions without requiring a globally flat Euclidean pixel map (R3).
+    - **Fail-closed epistemic isolation (R6)**: only ``EpistemicOrigin.LOCAL_VERIFIED`` writes
+      mutate places or topological edges.
+    """
+
+    def __init__(self, dim: int = DEFAULT_TASK_DIM) -> None:
+        self.dim = max(4, int(dim))
+        self._coords: dict[str, np.ndarray] = {}
+        self._metadata: dict[str, dict[str, Any]] = {}
+        self._adj: dict[str, list[TopologicalPlaceEdge]] = {}
+
+    def __len__(self) -> int:
+        return len(self._coords)
+
+    def register_place(
+        self,
+        place_id: str,
+        local_coord: Any,
+        *,
+        origin: EpistemicOrigin | int = EpistemicOrigin.LOCAL_VERIFIED,
+        metadata: dict[str, Any] | None = None,
+    ) -> np.ndarray:
+        resolved = EpistemicOrigin(int(origin))
+        require_local_verified_origin(resolved, context="TopologicalPlaceGraph.register_place")
+        pid = str(place_id or "").strip()
+        if not pid:
+            raise ValueError("place_id must be non-empty")
+        u = _fit_unit_f32(local_coord, self.dim)
+        if _fast_norm(u) <= 1e-8:
+            raise ValueError("local_coord must be finite and non-zero")
+        self._coords[pid] = np.ascontiguousarray(u, dtype=np.float32)
+        self._metadata[pid] = dict(metadata) if metadata else {}
+        self._adj.setdefault(pid, [])
+        return self._coords[pid].copy()
+
+    def get_coord(self, place_id: str) -> np.ndarray | None:
+        arr = self._coords.get(str(place_id))
+        return arr.copy() if arr is not None else None
+
+    def add_edge(
+        self,
+        src: str,
+        dst: str,
+        *,
+        action_label: str = "move",
+        metric_cost: float | None = None,
+        is_wormhole: bool = False,
+        bidirectional: bool = False,
+        origin: EpistemicOrigin | int = EpistemicOrigin.LOCAL_VERIFIED,
+    ) -> TopologicalPlaceEdge:
+        resolved = EpistemicOrigin(int(origin))
+        require_local_verified_origin(resolved, context="TopologicalPlaceGraph.add_edge")
+        s_id = str(src or "").strip()
+        d_id = str(dst or "").strip()
+        if s_id not in self._coords or d_id not in self._coords:
+            raise KeyError(f"Both places must be registered before adding edge: {s_id!r} -> {d_id!r}")
+        if metric_cost is None:
+            dist = _fast_norm(self._coords[d_id] - self._coords[s_id])
+            cost = max(0.05, 0.25 if is_wormhole else dist)
+        else:
+            cost = max(1e-4, float(metric_cost))
+        edge = TopologicalPlaceEdge(
+            src=s_id,
+            dst=d_id,
+            action_label=str(action_label or "move"),
+            metric_cost=cost,
+            is_wormhole=bool(is_wormhole),
+        )
+        self._adj.setdefault(s_id, []).append(edge)
+        if bidirectional:
+            rev = TopologicalPlaceEdge(
+                src=d_id,
+                dst=s_id,
+                action_label=str(action_label or "move"),
+                metric_cost=cost,
+                is_wormhole=bool(is_wormhole),
+            )
+            self._adj.setdefault(d_id, []).append(rev)
+        return edge
+
+    def local_displacement(self, src: str, dst: str) -> np.ndarray:
+        """Local metric displacement vector ``normalize(coord[dst] - coord[src])`` (Bush 2015)."""
+        c_src = self._coords.get(str(src))
+        c_dst = self._coords.get(str(dst))
+        if c_src is None or c_dst is None:
+            return np.zeros(self.dim, dtype=np.float32)
+        diff = (c_dst - c_src).astype(np.float32)
+        n = _fast_norm(diff)
+        return (diff * np.float32(1.0 / n)).astype(np.float32) if n > 1e-8 else np.zeros(self.dim, dtype=np.float32)
+
+    def shortest_path(self, src: str, dst: str) -> TopologicalRouteResult:
+        """Deterministic Dijkstra route over topological + wormhole edges with first-hop metric vector."""
+        s_id = str(src or "").strip()
+        d_id = str(dst or "").strip()
+        zero_vec = np.zeros(self.dim, dtype=np.float32)
+        if s_id not in self._coords or d_id not in self._coords:
+            return TopologicalRouteResult(False, (), (), float("inf"), False, zero_vec)
+        if s_id == d_id:
+            return TopologicalRouteResult(True, (s_id,), (), 0.0, False, zero_vec)
+
+        pq: list[tuple[float, str]] = [(0.0, s_id)]
+        best_cost: dict[str, float] = {s_id: 0.0}
+        prev_edge: dict[str, TopologicalPlaceEdge] = {}
+
+        while pq:
+            cur_cost, u = heapq.heappop(pq)
+            if cur_cost > best_cost.get(u, float("inf")) + 1e-12:
+                continue
+            if u == d_id:
+                break
+            for edge in self._adj.get(u, ()):
+                nxt_cost = cur_cost + edge.metric_cost
+                if nxt_cost + 1e-12 < best_cost.get(edge.dst, float("inf")):
+                    best_cost[edge.dst] = nxt_cost
+                    prev_edge[edge.dst] = edge
+                    heapq.heappush(pq, (nxt_cost, edge.dst))
+
+        if d_id not in prev_edge:
+            return TopologicalRouteResult(False, (), (), float("inf"), False, zero_vec)
+
+        rev_nodes = [d_id]
+        rev_labels: list[str] = []
+        used_wormhole = False
+        cur = d_id
+        while cur != s_id:
+            edge = prev_edge[cur]
+            rev_labels.append(edge.action_label)
+            if edge.is_wormhole:
+                used_wormhole = True
+            cur = edge.src
+            rev_nodes.append(cur)
+
+        path = tuple(reversed(rev_nodes))
+        labels = tuple(reversed(rev_labels))
+        disp = self.local_displacement(path[0], path[1])
+        return TopologicalRouteResult(
+            found=True,
+            path=path,
+            edge_labels=labels,
+            total_cost=round(float(best_cost[d_id]), 6),
+            uses_wormhole=used_wormhole,
+            local_displacement_vec=disp,
+        )
+
+
 class PathIntegrator:
-    """Recursive entorhinal path integrator ``e_{t+1} = normalize(tanh(e_t W_a))`` (Whittington 2022)."""
+    """Recursive entorhinal path integrator with directional Border-Cell anchor reset.
+
+    Implements Whittington (2022) ``e_{t+1} = normalize(tanh(e_t W_a))`` augmented with
+    Hardcastle, Ganguli & Giocomo (2015) / Peng et al. (2025) direction-dependent boundary
+    resets so non-visual path integration does not accumulate unbounded linear drift.
+    """
 
     def __init__(self, dim: int = DEFAULT_TASK_DIM, *, seed: int = 202204) -> None:
         self.dim = max(4, int(dim))
         self.seed = int(seed)
         self._action_mats: dict[str, np.ndarray] = {}
         self._action_mats_T: dict[str, np.ndarray] = {}
+        self._border_anchors: dict[str, BorderAnchor] = {}
+        self.steps_since_reset: int = 0
+        self.cumulative_drift_est: float = 0.0
+        self.border_resets_total: int = 0
+        self.last_border_reset: BorderResetEvent | None = None
         rng = np.random.default_rng(self.seed)
         init = rng.standard_normal(self.dim).astype(np.float32)
         self._state = np.ascontiguousarray(init * np.float32(1.0 / max(1e-8, _fast_norm(init))), dtype=np.float32)
@@ -423,7 +710,13 @@ class PathIntegrator:
     def state(self) -> np.ndarray:
         return self._state.copy()
 
+    @property
+    def border_anchors(self) -> tuple[BorderAnchor, ...]:
+        return tuple(self._border_anchors.values())
+
     def reset(self, seed_vec: Any | None = None) -> np.ndarray:
+        self.steps_since_reset = 0
+        self.cumulative_drift_est = 0.0
         if seed_vec is not None:
             u = _fit_unit_f32(seed_vec, self.dim)
             if _fast_norm(u) > 1e-8:
@@ -433,6 +726,131 @@ class PathIntegrator:
         init = rng.standard_normal(self.dim).astype(np.float32)
         self._state = np.ascontiguousarray(init * np.float32(1.0 / max(1e-8, _fast_norm(init))), dtype=np.float32)
         return self.state
+
+    def register_border_anchor(
+        self,
+        anchor_id: str,
+        boundary_normal: Any,
+        anchor_coord: Any,
+        *,
+        reset_gain: float = 0.90,
+        directional_threshold: float = 0.55,
+        origin: EpistemicOrigin | int = EpistemicOrigin.LOCAL_VERIFIED,
+    ) -> BorderAnchor:
+        """Register a verified directional Border-Cell anchor (R6 fail-closed)."""
+        resolved = EpistemicOrigin(int(origin))
+        require_local_verified_origin(resolved, context="PathIntegrator.register_border_anchor")
+        aid = str(anchor_id or "").strip()
+        if not aid:
+            raise ValueError("anchor_id must be non-empty")
+        bn = _fit_unit_f32(boundary_normal, self.dim)
+        ac = _fit_unit_f32(anchor_coord, self.dim)
+        if _fast_norm(bn) <= 1e-8 or _fast_norm(ac) <= 1e-8:
+            raise ValueError("boundary_normal and anchor_coord must be finite non-zero vectors")
+        anchor = BorderAnchor(
+            anchor_id=aid,
+            boundary_normal=np.ascontiguousarray(bn, dtype=np.float32),
+            anchor_coord=np.ascontiguousarray(ac, dtype=np.float32),
+            reset_gain=_clamp(reset_gain, 0.05, 1.0),
+            directional_threshold=_clamp(directional_threshold, 0.0, 0.99),
+            origin=resolved,
+        )
+        self._border_anchors[aid] = anchor
+        return anchor
+
+    def apply_border_reset(
+        self,
+        heading_vec: Any,
+        *,
+        observed_boundary_normal: Any = None,
+        anchor_id: str | None = None,
+        use_simd: bool = True,
+    ) -> BorderResetEvent:
+        """Apply direction-dependent Border-Cell reset when heading matches a registered boundary."""
+        if not self._border_anchors:
+            ev = BorderResetEvent(False, "", 0.0, 0.0, 0.0, 0.0, self.steps_since_reset)
+            self.last_border_reset = ev
+            return ev
+
+        h_u = _fit_unit_f32(heading_vec, self.dim)
+        if _fast_norm(h_u) <= 1e-8:
+            ev = BorderResetEvent(False, "", 0.0, 0.0, 0.0, 0.0, self.steps_since_reset)
+            self.last_border_reset = ev
+            return ev
+
+        obs_n = _fit_unit_f32(observed_boundary_normal, self.dim) if observed_boundary_normal is not None else None
+        obs_ok = obs_n is not None and _fast_norm(obs_n) > 1e-8
+
+        candidates = (
+            [self._border_anchors[anchor_id]]
+            if (anchor_id is not None and anchor_id in self._border_anchors)
+            else list(self._border_anchors.values())
+        )
+
+        best_anchor: BorderAnchor | None = None
+        best_score = -2.0
+        for cand in candidates:
+            h_align = float(np.dot(h_u, cand.boundary_normal))
+            if obs_ok and obs_n is not None:
+                # Encountered boundary normal must match both anchor normal and travel heading
+                n_align = float(np.dot(obs_n, cand.boundary_normal))
+                eff_align = min(h_align, n_align)
+            else:
+                eff_align = h_align
+            if eff_align > best_score:
+                best_score = eff_align
+                best_anchor = cand
+
+        if best_anchor is None:
+            ev = BorderResetEvent(False, "", 0.0, 0.0, 0.0, 0.0, self.steps_since_reset)
+            self.last_border_reset = ev
+            return ev
+
+        # When observed_boundary_normal was provided and misaligned with best_anchor, block trigger
+        if obs_ok and obs_n is not None and float(np.dot(obs_n, best_anchor.boundary_normal)) < best_anchor.directional_threshold:
+            pre_d = _fast_norm(self._state - best_anchor.anchor_coord)
+            ev = BorderResetEvent(
+                triggered=False,
+                anchor_id=best_anchor.anchor_id,
+                directional_alignment=round(best_score, 6),
+                pre_reset_drift=round(pre_d, 6),
+                post_reset_drift=round(pre_d, 6),
+                drift_reduction_ratio=0.0,
+                steps_since_last_reset=self.steps_since_reset,
+            )
+            self.last_border_reset = ev
+            return ev
+
+        out_e, triggered, dir_align, pre_d, post_d, ok = border_reset_step(
+            self._state,
+            best_anchor.anchor_coord,
+            best_anchor.boundary_normal,
+            h_u,
+            reset_gain=best_anchor.reset_gain,
+            directional_threshold=best_anchor.directional_threshold,
+            use_simd=use_simd,
+        )
+        steps_before = self.steps_since_reset
+        if ok and triggered:
+            self._state = np.ascontiguousarray(out_e, dtype=np.float32)
+            self.steps_since_reset = 0
+            self.cumulative_drift_est = post_d
+            self.border_resets_total += 1
+            reduction = _clamp(1.0 - post_d / max(1e-8, pre_d), 0.0, 1.0) if pre_d > 1e-8 else 0.0
+        else:
+            reduction = 0.0
+
+        ev = BorderResetEvent(
+            triggered=bool(ok and triggered),
+            anchor_id=best_anchor.anchor_id,
+            directional_alignment=round(dir_align, 6),
+            pre_reset_drift=round(pre_d, 6),
+            post_reset_drift=round(post_d, 6),
+            drift_reduction_ratio=round(reduction, 6),
+            steps_since_last_reset=steps_before,
+        )
+        self.last_border_reset = ev
+        return ev
 
     def transition_matrix(self, action_id: str) -> np.ndarray:
         """Deterministically construct an orthogonal action transition operator ``W_a`` via QR."""
@@ -456,8 +874,15 @@ class PathIntegrator:
         *,
         external_anchor: Any = None,
         anchor_blend: float = 0.0,
+        drift_noise_vec: Any = None,
+        heading_vec: Any = None,
+        boundary_normal: Any = None,
     ) -> np.ndarray:
-        """Advance path-integrated structural coordinate ``e_{t+1} = norm(tanh(e_t W_a))``."""
+        """Advance path-integrated structural coordinate ``e_{t+1} = norm(tanh(e_t W_a))``.
+
+        When ``boundary_normal`` and ``heading_vec`` are provided, automatically evaluates
+        directional Border-Cell reset after self-motion integration.
+        """
         aid = str(action_id or "step")
         w_a = self.transition_matrix(aid)
         if _SD_PATH_STEP is not None:
@@ -479,17 +904,29 @@ class PathIntegrator:
                 _c_ptr(out),
             )
             self._state = out
-            return self._state
+        else:
+            nxt = np.tanh(self._state @ w_a).astype(np.float32)
+            if external_anchor is not None and float(anchor_blend) > 0.0:
+                anc = _fit_unit_f32(external_anchor, self.dim)
+                if _fast_norm(anc) > 1e-8:
+                    b = _clamp(anchor_blend, 0.0, 1.0)
+                    nxt = (1.0 - b) * nxt + b * anc
+            n2 = float(np.dot(nxt, nxt))
+            if n2 > 1e-16:
+                self._state = np.ascontiguousarray(nxt * np.float32(1.0 / math.sqrt(n2)), dtype=np.float32)
 
-        nxt = np.tanh(self._state @ w_a).astype(np.float32)
-        if external_anchor is not None and float(anchor_blend) > 0.0:
-            anc = _fit_unit_f32(external_anchor, self.dim)
-            if _fast_norm(anc) > 1e-8:
-                b = _clamp(anchor_blend, 0.0, 1.0)
-                nxt = (1.0 - b) * nxt + b * anc
-        n2 = float(np.dot(nxt, nxt))
-        if n2 > 1e-16:
-            self._state = np.ascontiguousarray(nxt * np.float32(1.0 / math.sqrt(n2)), dtype=np.float32)
+        if drift_noise_vec is not None:
+            noise = np.asarray(drift_noise_vec, dtype=np.float32).ravel()
+            if noise.size == self.dim and bool(np.all(np.isfinite(noise))):
+                perturbed = (self._state + noise).astype(np.float32)
+                pn2 = float(np.dot(perturbed, perturbed))
+                if pn2 > 1e-16:
+                    self._state = np.ascontiguousarray(perturbed * np.float32(1.0 / math.sqrt(pn2)), dtype=np.float32)
+
+        self.steps_since_reset += 1
+        self.cumulative_drift_est = min(2.0, self.cumulative_drift_est + 0.025)
+        if boundary_normal is not None and heading_vec is not None and self._border_anchors:
+            self.apply_border_reset(heading_vec, observed_boundary_normal=boundary_normal)
         return self._state
 
     def peek_next(self, action_id: str = "step") -> np.ndarray:
@@ -633,6 +1070,7 @@ class TEMTHippocampalMemory:
         self.M_kv = self.S_kv
 
         self.path_integrator = PathIntegrator(dim=self.task_dim, seed=int(seed) + 17)
+        self.topological_graph = TopologicalPlaceGraph(dim=self.task_dim)
         self._traces: list[HippocampalKVTrace] = []
         self._by_concept: dict[str, HippocampalKVTrace] = {}
         self._cache_version: int = -1
@@ -657,6 +1095,48 @@ class TEMTHippocampalMemory:
         self.writes_total: int = 0
         self.forgets_total: int = 0
         self.queries_total: int = 0
+
+    def register_border_anchor(
+        self,
+        anchor_id: str,
+        boundary_normal: Any,
+        anchor_coord: Any,
+        *,
+        reset_gain: float = 0.90,
+        directional_threshold: float = 0.55,
+        origin: EpistemicOrigin | int = EpistemicOrigin.LOCAL_VERIFIED,
+    ) -> BorderAnchor:
+        """Register a verified Border-Cell directional anchor on ``path_integrator`` & ``topological_graph``."""
+        anchor = self.path_integrator.register_border_anchor(
+            anchor_id,
+            boundary_normal,
+            anchor_coord,
+            reset_gain=reset_gain,
+            directional_threshold=directional_threshold,
+            origin=origin,
+        )
+        self.topological_graph.register_place(anchor.anchor_id, anchor.anchor_coord, origin=origin)
+        return anchor
+
+    def apply_border_reset(
+        self,
+        heading_vec: Any,
+        *,
+        observed_boundary_normal: Any = None,
+        anchor_id: str | None = None,
+        use_simd: bool = True,
+    ) -> BorderResetEvent:
+        """Apply directional Border-Cell anchor reset on the path integrator."""
+        return self.path_integrator.apply_border_reset(
+            heading_vec,
+            observed_boundary_normal=observed_boundary_normal,
+            anchor_id=anchor_id,
+            use_simd=use_simd,
+        )
+
+    def plan_hybrid_route(self, src_place: str, dst_place: str) -> TopologicalRouteResult:
+        """Plan large-scale topological route (with wormholes) + first-hop local metric vector."""
+        return self.topological_graph.shortest_path(src_place, dst_place)
 
     def _ensure_trace_mats(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         n_tr = len(self._traces)
@@ -722,11 +1202,19 @@ class TEMTHippocampalMemory:
         action_id: str = "step",
         advance_path: bool = False,
         anchor_blend: float = 0.45,
+        heading_vec: Any = None,
+        boundary_normal: Any = None,
         tick: int = 0,
     ) -> StructuralReferenceFrame:
         """Assemble factorized reference frame ``g_t = [g_task, g_partner, g_affect]``."""
         if advance_path:
-            task_vec = self.path_integrator.step(action_id, external_anchor=g_task, anchor_blend=anchor_blend)
+            task_vec = self.path_integrator.step(
+                action_id,
+                external_anchor=g_task,
+                anchor_blend=anchor_blend,
+                heading_vec=heading_vec,
+                boundary_normal=boundary_normal,
+            )
         elif g_task is not None:
             task_vec = g_task
         else:
@@ -1356,6 +1844,8 @@ __all__ = [
     "UHN_KERNEL_DOT",
     "UHN_KERNEL_EUCLIDEAN",
     "UHN_KERNEL_MANHATTAN",
+    "BorderAnchor",
+    "BorderResetEvent",
     "HippocampalKVTrace",
     "PathIntegrator",
     "StructuralReferenceFrame",
@@ -1364,6 +1854,10 @@ __all__ = [
     "TEMTHippocampalMemory",
     "TEMTRecallHit",
     "TEMTRecallResult",
+    "TopologicalPlaceEdge",
+    "TopologicalPlaceGraph",
+    "TopologicalRouteResult",
+    "border_reset_step",
     "gdn2_readout",
     "gdn2_step",
     "uhn_retrieve",
