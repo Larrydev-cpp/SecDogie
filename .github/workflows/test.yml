@@ -75,6 +75,7 @@ jobs:
             needs_agent: true      # the end-to-end test drives the real agent loop
             needs_dialogue: true
             needs_policy: true     # the node verifies injected policy bundles
+            needs_life: true       # quic_sync wires secdogie_life HLC & skill_sync
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
