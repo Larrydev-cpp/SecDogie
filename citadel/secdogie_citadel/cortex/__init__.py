@@ -211,10 +211,14 @@ from .dynamic_manifold import (
     ReconsolidationResult,
 )
 from .evb_replay import (
+    COSTA_OPTIMAL_THETA_PHASE_RAD,
+    AmygdalaSalienceTag,
+    DualBandPatternSeparationVerdict,
     EVBSWRReplayer,
     ReplayDirection,
     SWRBurstReport,
     SWRReplayEvent,
+    evaluate_dual_band_separation,
 )
 from .frontier_reasoner import (
     DEFAULT_LATENT_DIM,
@@ -279,10 +283,16 @@ from .hrm_recurrent import (
     HRMTickTrace,
 )
 from .larimar_adapter import (
+    BenignAnchorRidgeAligner,
+    DirecterPlausibilityGate,
+    KVCacheRewriteResult,
     LarimarForgetReceipt,
     LarimarInjectionResult,
     LarimarMemoryAdapter,
     LarimarWriteReceipt,
+    OrthogonalPolicyBasis,
+    PolicyRewriteResult,
+    geosteer_rotate,
 )
 from .markov_blanket import (
     RUNTIME_BROWSER_WASM,
@@ -429,6 +439,8 @@ from .temt_memory import (
     UHN_KERNEL_DOT,
     UHN_KERNEL_EUCLIDEAN,
     UHN_KERNEL_MANHATTAN,
+    BorderAnchor,
+    BorderResetEvent,
     HippocampalKVTrace,
     PathIntegrator,
     StructuralReferenceFrame,
@@ -437,6 +449,10 @@ from .temt_memory import (
     TEMTHippocampalMemory,
     TEMTRecallHit,
     TEMTRecallResult,
+    TopologicalPlaceEdge,
+    TopologicalPlaceGraph,
+    TopologicalRouteResult,
+    border_reset_step,
     gdn2_readout,
     gdn2_step,
     uhn_retrieve,
@@ -865,4 +881,20 @@ __all__ = [
     "gdn2_readout",
     "gdn2_step",
     "uhn_retrieve",
+    "COSTA_OPTIMAL_THETA_PHASE_RAD",
+    "AmygdalaSalienceTag",
+    "BenignAnchorRidgeAligner",
+    "BorderAnchor",
+    "BorderResetEvent",
+    "DirecterPlausibilityGate",
+    "DualBandPatternSeparationVerdict",
+    "KVCacheRewriteResult",
+    "OrthogonalPolicyBasis",
+    "PolicyRewriteResult",
+    "TopologicalPlaceEdge",
+    "TopologicalPlaceGraph",
+    "TopologicalRouteResult",
+    "border_reset_step",
+    "evaluate_dual_band_separation",
+    "geosteer_rotate",
 ]

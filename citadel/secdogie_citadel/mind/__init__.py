@@ -110,6 +110,7 @@ from .persona_subspace import (
     DecodedInputResult,
     PersonaPrototype,
     PersonaSubspaceMemory,
+    PragmaticDecodeResult,
 )
 from .plan import DISSUADE, PROCEED, REFUSE, STEPS, Thought, think, weightiest
 from .trajectory import (
@@ -338,5 +339,6 @@ __all__ = [
     "PerceivedOtherAffectState",
     "PersonaPrototype",
     "PersonaSubspaceMemory",
+    "PragmaticDecodeResult",
     "SelfAffectState",
 ]

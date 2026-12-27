@@ -2378,6 +2378,8 @@ class LifeDaemon:
         error_jump = max(0.0, pre_err - self._prev_appraisal_err)
         aff_pe = aff_snap.grid_state.affective_prediction_error if aff_snap.grid_state is not None else 0.0
         is_idle_dmn = self.mode is CognitiveMode.DMN and not human_called
+        self_arousal = float(aff_snap.self_affect.arousal_fast)
+        self_valence = float(aff_snap.self_affect.valence_fast)
         swr_burst = self.swr_replayer.maybe_replay(
             current_frame=curr_frame,
             predicted_next_frame=pred_frame,
@@ -2388,6 +2390,10 @@ class LifeDaemon:
             global_error=pre_err,
             affective_pred_error=aff_pe,
             arousal_gain=gain_field.reconsolidation_window_gain,
+            amygdala_arousal=self_arousal,
+            amygdala_valence=self_valence,
+            theta_coherence=max(0.55, 1.0 - 0.35 * pre_err),
+            alpha_suppression=0.0,
             force_swr=force_swr,
         )
         self.last_swr_burst = swr_burst

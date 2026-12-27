@@ -404,6 +404,34 @@ def _configure_simd_lib(lib: ctypes.CDLL) -> bool:
 
         lib.sd_temt_path_step_f32.argtypes = [c_vp, c_vp, c_vp, c_f32, c_i32, c_vp]
         lib.sd_temt_path_step_f32.restype = None
+
+    if hasattr(lib, "sd_geosteer_rotate_f32"):
+        lib.sd_geosteer_rotate_f32.argtypes = [c_vp, c_vp, c_f32, c_i32, c_vp]
+        lib.sd_geosteer_rotate_f32.restype = c_i32
+
+        lib.sd_border_reset_f32.argtypes = [
+            c_vp,
+            c_vp,
+            c_vp,
+            c_vp,
+            c_f32,
+            c_f32,
+            c_i32,
+            c_vp,
+            c_vp,
+        ]
+        lib.sd_border_reset_f32.restype = c_i32
+
+        lib.sd_dual_band_gate_f32.argtypes = [
+            c_f32,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_f32,
+            c_vp,
+        ]
+        lib.sd_dual_band_gate_f32.restype = c_i32
     return True
 
 
@@ -483,7 +511,7 @@ def _load_native_simd_lib() -> tuple[ctypes.CDLL | None, str]:
         if cand.is_file():
             lib, name = _try_load(cand)
             if lib is not None:
-                if hasattr(lib, "sd_gdn2_step_f32") or env_override:
+                if hasattr(lib, "sd_geosteer_rotate_f32") or env_override:
                     return lib, name
                 stale_fallback = (lib, name)
 

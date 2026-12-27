@@ -2721,3 +2721,306 @@ SD_SIMD_API void sd_temt_path_step_f32(
         }
     }
 }
+
+/* =========================================================================
+ * 5. PR-12 GeoSteer Hyperspherical Rotation, Border-Cell Reset & Dual-Band Gate
+ * ========================================================================= */
+
+SD_SIMD_API int32_t sd_geosteer_rotate_f32(
+    const float *h,
+    const float *v_dir,
+    float angle_rad,
+    int32_t dim,
+    float *out_h
+) {
+    if (!h || !v_dir || !out_h || dim <= 0) {
+        return 1;
+    }
+    if (!isfinite(angle_rad)) {
+        memcpy(out_h, h, (size_t)dim * sizeof(float));
+        return 1;
+    }
+
+    float h_norm2 = 0.0f;
+    float hv_dot = 0.0f;
+    float v_norm2 = 0.0f;
+    int32_t i = 0;
+#if defined(__AVX2__)
+    __m256 acc_hh = _mm256_setzero_ps();
+    __m256 acc_hv = _mm256_setzero_ps();
+    __m256 acc_vv = _mm256_setzero_ps();
+    for (; i + 8 <= dim; i += 8) {
+        __m256 vh = _mm256_loadu_ps(h + i);
+        __m256 vv = _mm256_loadu_ps(v_dir + i);
+        acc_hh = sd_fmadd_ps(vh, vh, acc_hh);
+        acc_hv = sd_fmadd_ps(vh, vv, acc_hv);
+        acc_vv = sd_fmadd_ps(vv, vv, acc_vv);
+    }
+    __m128 hh4 = _mm_add_ps(_mm256_castps256_ps128(acc_hh), _mm256_extractf128_ps(acc_hh, 1));
+    __m128 hh2 = _mm_add_ps(hh4, _mm_movehdup_ps(hh4));
+    h_norm2 = _mm_cvtss_f32(_mm_add_ss(hh2, _mm_movehl_ps(hh2, hh2)));
+
+    __m128 hv4 = _mm_add_ps(_mm256_castps256_ps128(acc_hv), _mm256_extractf128_ps(acc_hv, 1));
+    __m128 hv2 = _mm_add_ps(hv4, _mm_movehdup_ps(hv4));
+    hv_dot = _mm_cvtss_f32(_mm_add_ss(hv2, _mm_movehl_ps(hv2, hv2)));
+
+    __m128 vv4 = _mm_add_ps(_mm256_castps256_ps128(acc_vv), _mm256_extractf128_ps(acc_vv, 1));
+    __m128 vv2 = _mm_add_ps(vv4, _mm_movehdup_ps(vv4));
+    v_norm2 = _mm_cvtss_f32(_mm_add_ss(vv2, _mm_movehl_ps(vv2, vv2)));
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc_hh = vdupq_n_f32(0.0f);
+    float32x4_t acc_hv = vdupq_n_f32(0.0f);
+    float32x4_t acc_vv = vdupq_n_f32(0.0f);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t vh = vld1q_f32(h + i);
+        float32x4_t vv = vld1q_f32(v_dir + i);
+        acc_hh = vfmaq_f32(acc_hh, vh, vh);
+        acc_hv = vfmaq_f32(acc_hv, vh, vv);
+        acc_vv = vfmaq_f32(acc_vv, vv, vv);
+    }
+    h_norm2 = vaddvq_f32(acc_hh);
+    hv_dot = vaddvq_f32(acc_hv);
+    v_norm2 = vaddvq_f32(acc_vv);
+#endif
+    for (; i < dim; ++i) {
+        float hi = h[i];
+        float vi = v_dir[i];
+        h_norm2 += hi * hi;
+        hv_dot += hi * vi;
+        v_norm2 += vi * vi;
+    }
+
+    if (!isfinite(h_norm2) || !isfinite(hv_dot) || !isfinite(v_norm2)) {
+        memcpy(out_h, h, (size_t)dim * sizeof(float));
+        return 1;
+    }
+    if (h_norm2 <= 1e-16f || v_norm2 <= 1e-16f || fabsf(angle_rad) <= 1e-8f) {
+        if (out_h != h) {
+            memcpy(out_h, h, (size_t)dim * sizeof(float));
+        }
+        return 0;
+    }
+
+    float proj_coef = hv_dot / h_norm2;
+    float vp_norm2 = 0.0f;
+    i = 0;
+#if defined(__AVX2__)
+    __m256 v_proj = _mm256_set1_ps(proj_coef);
+    __m256 acc_vp = _mm256_setzero_ps();
+    for (; i + 8 <= dim; i += 8) {
+        __m256 vh = _mm256_loadu_ps(h + i);
+        __m256 vv = _mm256_loadu_ps(v_dir + i);
+        __m256 vp = _mm256_sub_ps(vv, _mm256_mul_ps(v_proj, vh));
+        acc_vp = sd_fmadd_ps(vp, vp, acc_vp);
+    }
+    __m128 vp4 = _mm_add_ps(_mm256_castps256_ps128(acc_vp), _mm256_extractf128_ps(acc_vp, 1));
+    __m128 vp2 = _mm_add_ps(vp4, _mm_movehdup_ps(vp4));
+    vp_norm2 = _mm_cvtss_f32(_mm_add_ss(vp2, _mm_movehl_ps(vp2, vp2)));
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t v_proj = vdupq_n_f32(proj_coef);
+    float32x4_t acc_vp = vdupq_n_f32(0.0f);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t vh = vld1q_f32(h + i);
+        float32x4_t vv = vld1q_f32(v_dir + i);
+        float32x4_t vp = vsubq_f32(vv, vmulq_f32(v_proj, vh));
+        acc_vp = vfmaq_f32(acc_vp, vp, vp);
+    }
+    vp_norm2 = vaddvq_f32(acc_vp);
+#endif
+    for (; i < dim; ++i) {
+        float vp = v_dir[i] - proj_coef * h[i];
+        vp_norm2 += vp * vp;
+    }
+
+    if (!isfinite(vp_norm2) || vp_norm2 <= 1e-16f) {
+        if (out_h != h) {
+            memcpy(out_h, h, (size_t)dim * sizeof(float));
+        }
+        return 0;
+    }
+
+    float h_norm = sqrtf(h_norm2);
+    float c = cosf(angle_rad);
+    float b = sinf(angle_rad) * (h_norm / sqrtf(vp_norm2));
+    float a = c - b * proj_coef;
+
+    i = 0;
+#if defined(__AVX2__)
+    __m256 va = _mm256_set1_ps(a);
+    __m256 vb = _mm256_set1_ps(b);
+    for (; i + 8 <= dim; i += 8) {
+        __m256 vh = _mm256_loadu_ps(h + i);
+        __m256 vv = _mm256_loadu_ps(v_dir + i);
+        __m256 vo = sd_fmadd_ps(vb, vv, _mm256_mul_ps(va, vh));
+        _mm256_storeu_ps(out_h + i, vo);
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t va = vdupq_n_f32(a);
+    float32x4_t vb = vdupq_n_f32(b);
+    for (; i + 4 <= dim; i += 4) {
+        float32x4_t vh = vld1q_f32(h + i);
+        float32x4_t vv = vld1q_f32(v_dir + i);
+        float32x4_t vo = vfmaq_f32(vmulq_f32(va, vh), vb, vv);
+        vst1q_f32(out_h + i, vo);
+    }
+#endif
+    for (; i < dim; ++i) {
+        out_h[i] = a * h[i] + b * v_dir[i];
+    }
+    return 0;
+}
+
+SD_SIMD_API int32_t sd_border_reset_f32(
+    const float *e_state,
+    const float *anchor_coord,
+    const float *boundary_normal,
+    const float *heading_vec,
+    float reset_gain,
+    float dir_thresh,
+    int32_t dim,
+    float *out_e,
+    float *out_scalars
+) {
+    if (!e_state || !anchor_coord || !boundary_normal || !heading_vec || !out_e || dim <= 0) {
+        return 1;
+    }
+    if (!isfinite(reset_gain) || !isfinite(dir_thresh)) {
+        if (out_e != e_state) {
+            memcpy(out_e, e_state, (size_t)dim * sizeof(float));
+        }
+        if (out_scalars) {
+            out_scalars[0] = 0.0f;
+            out_scalars[1] = 0.0f;
+            out_scalars[2] = 0.0f;
+            out_scalars[3] = 0.0f;
+        }
+        return 1;
+    }
+
+    float hn_dot = 0.0f;
+    float hh = 0.0f;
+    float nn = 0.0f;
+    float ee = 0.0f;
+    float aa = 0.0f;
+    float pre_d2 = 0.0f;
+    for (int32_t i = 0; i < dim; ++i) {
+        float ei = e_state[i];
+        float ai = anchor_coord[i];
+        float ni = boundary_normal[i];
+        float hi = heading_vec[i];
+        float diff = ei - ai;
+        ee += ei * ei;
+        aa += ai * ai;
+        hh += hi * hi;
+        nn += ni * ni;
+        hn_dot += hi * ni;
+        pre_d2 += diff * diff;
+    }
+    if (!isfinite(ee) || !isfinite(aa) || !isfinite(hh) || !isfinite(nn) || !isfinite(hn_dot) || !isfinite(pre_d2)) {
+        if (out_e != e_state) {
+            memcpy(out_e, e_state, (size_t)dim * sizeof(float));
+        }
+        if (out_scalars) {
+            out_scalars[0] = 0.0f;
+            out_scalars[1] = 0.0f;
+            out_scalars[2] = 0.0f;
+            out_scalars[3] = 0.0f;
+        }
+        return 1;
+    }
+
+    float pre_drift = sqrtf(pre_d2);
+    float dir_align = (hh > 1e-16f && nn > 1e-16f) ? (hn_dot / sqrtf(hh * nn)) : 0.0f;
+    float g = reset_gain;
+    if (g < 0.0f) g = 0.0f;
+    if (g > 1.0f) g = 1.0f;
+
+    if (dir_align < dir_thresh || g <= 0.0f || aa <= 1e-16f) {
+        if (out_e != e_state) {
+            memcpy(out_e, e_state, (size_t)dim * sizeof(float));
+        }
+        if (out_scalars) {
+            out_scalars[0] = 0.0f;
+            out_scalars[1] = dir_align;
+            out_scalars[2] = pre_drift;
+            out_scalars[3] = pre_drift;
+        }
+        return 0;
+    }
+
+    float one_m_g = 1.0f - g;
+    float out_n2 = 0.0f;
+    for (int32_t i = 0; i < dim; ++i) {
+        float v = one_m_g * e_state[i] + g * anchor_coord[i];
+        out_e[i] = v;
+        out_n2 += v * v;
+    }
+    if (out_n2 > 1e-16f) {
+        float inv_n = 1.0f / sqrtf(out_n2);
+        for (int32_t i = 0; i < dim; ++i) {
+            out_e[i] *= inv_n;
+        }
+    }
+    float post_d2 = 0.0f;
+    for (int32_t i = 0; i < dim; ++i) {
+        float diff = out_e[i] - anchor_coord[i];
+        post_d2 += diff * diff;
+    }
+    float post_drift = sqrtf(post_d2);
+    if (out_scalars) {
+        out_scalars[0] = 1.0f;
+        out_scalars[1] = dir_align;
+        out_scalars[2] = pre_drift;
+        out_scalars[3] = post_drift;
+    }
+    return 0;
+}
+
+SD_SIMD_API int32_t sd_dual_band_gate_f32(
+    float top1_sim,
+    float top2_sim,
+    float theta_coherence,
+    float alpha_suppression,
+    float phase_rad,
+    float base_margin,
+    float *out_scalars
+) {
+    if (!out_scalars) {
+        return 1;
+    }
+    if (
+        !isfinite(top1_sim) || !isfinite(top2_sim) ||
+        !isfinite(theta_coherence) || !isfinite(alpha_suppression) ||
+        !isfinite(phase_rad) || !isfinite(base_margin)
+    ) {
+        out_scalars[0] = 0.0f;
+        out_scalars[1] = 0.0f;
+        out_scalars[2] = 0.35f;
+        out_scalars[3] = 0.0f;
+        return 1;
+    }
+
+    float tc = theta_coherence;
+    if (tc < 0.0f) tc = 0.0f;
+    if (tc > 1.0f) tc = 1.0f;
+    float as = alpha_suppression;
+    if (as < 0.0f) as = 0.0f;
+    if (as > 1.0f) as = 1.0f;
+
+    float margin = top1_sim - top2_sim;
+    float eff_floor = base_margin + 0.22f * as - 0.06f * tc;
+    if (eff_floor < 0.04f) eff_floor = 0.04f;
+    if (eff_floor > 0.35f) eff_floor = 0.35f;
+
+    float accepted = (margin >= eff_floor) ? 1.0f : 0.0f;
+    /* Costa et al. (2022) optimal amygdala-hippocampus theta phase offset ~1.67 rad */
+    float phase_gain = 0.5f * (1.0f + cosf(phase_rad - 1.67f));
+    if (phase_gain < 0.0f) phase_gain = 0.0f;
+    if (phase_gain > 1.0f) phase_gain = 1.0f;
+
+    out_scalars[0] = accepted;
+    out_scalars[1] = margin;
+    out_scalars[2] = eff_floor;
+    out_scalars[3] = phase_gain;
+    return 0;
+}
